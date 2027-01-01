@@ -36,7 +36,7 @@
 //! own mutex.
 
 use std::sync::{
-    Arc, Weak,
+    Arc, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
@@ -190,9 +190,6 @@ pub struct TrxInner {
     pub deadlock_mark: bool,
     /// The consistent read view (`trx->read_view`).
     pub read_view: Option<crate::read::read0read::ReadViewHandle>,
-    /// For a read-only transaction as of a past LSN, that LSN: the read
-    /// view is of then, and the transaction cannot be started again.
-    pub as_of_lsn: Option<Lsn>,
     /// See [`Trx::failure`]; and the undo number down to which a rollback has
     /// to go to repair it. [`Trx::set_failure`] changes it.
     pub(super) failure: Option<(DbErr, UndoNo)>,
@@ -273,6 +270,10 @@ pub struct Trx {
     changes: Changes,
     /// [`IsolationLevel`] as a `u8`.
     isolation: AtomicU8,
+    /// For a read-only transaction as of a past LSN, that LSN: the read
+    /// view is of then, and the transaction cannot be started again.
+    as_of_lsn: OnceLock<Lsn>,
+    /// Whoever takes it together with `undo` takes it second.
     inner: Mutex<TrxInner>,
     undo: StepMutex<TrxUndoLogs>,
     /// `trx->check_foreigns`.
@@ -346,6 +347,7 @@ impl Trx {
             isolation: AtomicU8::new(iso_to_u8(
                 IsolationLevel::RepeatableRead,
             )),
+            as_of_lsn: OnceLock::new(),
             inner: Mutex::new(TrxInner {
                 no: u64::MAX,
                 ..TrxInner::default()
@@ -431,14 +433,14 @@ impl Trx {
         lsn: Lsn,
         view: crate::read::read0read::ReadViewHandle,
     ) {
-        let mut i = self.inner.lock();
-        i.read_view = Some(view);
-        i.as_of_lsn = Some(lsn);
+        self.inner.lock().read_view = Some(view);
+        let was_set = self.as_of_lsn.set(lsn).is_err();
+        debug_assert!(!was_set);
     }
 
     /// The LSN of [`Self::read_as_of`].
     pub fn as_of_lsn(&self) -> Option<Lsn> {
-        self.inner.lock().as_of_lsn
+        self.as_of_lsn.get().copied()
     }
 
     /// `trx->undo_no`.
@@ -686,7 +688,7 @@ impl Trx {
         self.sys()?;
         let mut inner = self.inner.lock();
         if inner.state != TrxState::NotStarted
-            || inner.as_of_lsn.is_some()
+            || self.as_of_lsn.get().is_some()
             || inner.ending
         {
             return Err(DbErr::Error);
@@ -869,9 +871,9 @@ impl Trx {
         i.savepoints.iter().any(|s| s.savept.least_undo_no < i.undo_no)
     }
 
-    /// `trx_savept_take`.
+    /// `trx_savept_take`, for whoever has the turn.
     pub fn savept_take(&self) -> TrxSavept {
-        TrxSavept { least_undo_no: self.inner.lock().undo_no }
+        TrxSavept { least_undo_no: self.get_undo_no() }
     }
 
     // -------------------------------------------------------------------
@@ -891,9 +893,13 @@ impl Trx {
 
     /// An undo record for a row of the table `changed` is on its page, which is
     /// still latched. `undo_no` is the next number.
-    pub(super) fn written(&self, undo_no: UndoNo, changed: u64) {
-        let mut inner = self.inner.lock();
-        self.set_undo_no(&mut inner, undo_no);
+    pub(super) fn written(
+        &self,
+        inner: &mut TrxInner,
+        undo_no: UndoNo,
+        changed: u64,
+    ) {
+        self.set_undo_no(inner, undo_no);
         inner.changed.add(changed);
         self.n_changes.store(inner.changed.n, Ordering::Release);
     }

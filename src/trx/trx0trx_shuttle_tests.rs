@@ -36,7 +36,11 @@ fn rows_read_ahead_meet_own_changes() {
                     let turn = t.turn.lock().await;
                     let is_same = thread_rng().gen_bool(0.5);
                     // The undo record comes first.
-                    t.written(n, if is_same { TABLE } else { OTHER_TABLE });
+                    t.written(
+                        &mut t.lock_inner(),
+                        n,
+                        if is_same { TABLE } else { OTHER_TABLE },
+                    );
                     if is_same {
                         r.store(n, Ordering::Release);
                     }
@@ -89,7 +93,7 @@ fn remembered_checks_meet_changes() {
                         t.set_failure(&mut t.lock_inner(), failure);
                     }
                     3 => t.count_undone(),
-                    _ => t.written(1, TABLE),
+                    _ => t.written(&mut t.lock_inner(), 1, TABLE),
                 }
                 ret.store(true, Ordering::Release);
             });

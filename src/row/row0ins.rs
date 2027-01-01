@@ -852,8 +852,7 @@ pub(crate) fn row_try_insert<V: Deref<Target = [u8]>>(
     if !may_insert {
         return None;
     }
-    let now = env.table(id)?;
-    if !Arc::ptr_eq(&now, table) || now.dict.dropped {
+    if !env.is_current(table) {
         return None;
     }
     let savept = trx.savept_take();
