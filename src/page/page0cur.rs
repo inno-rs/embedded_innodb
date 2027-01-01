@@ -30,7 +30,8 @@ use crate::{
     },
     page::page0key::{
         WholeRec, page_left_out, page_rec_begins_with, page_rec_get_offsets,
-        page_rec_get_offsets_in, page_rec_left_out, page_rec_whole,
+        page_rec_get_offsets_in, page_rec_get_sizes, page_rec_left_out,
+        page_rec_whole,
     },
     page::page0page::{
         IndexPage, MovedRecs, PAGE_DIR_PREFIX_SLOT_SIZE,
@@ -767,8 +768,8 @@ pub(crate) fn page_free_rec(
     if rec == 0 {
         return Ok(None);
     }
-    let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
-    Ok((offsets.size() >= rec_size).then_some((rec, offsets.extra_size())))
+    let sizes = page_rec_get_sizes(p, rec, index)?;
+    Ok((sizes.size >= rec_size).then_some((rec, sizes.extra)))
 }
 
 /// [`page_cur_insert_rec_low`] of a record of `rec_size` bytes, which `create`
