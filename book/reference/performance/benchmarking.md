@@ -134,6 +134,38 @@ so it can run only once on the same files.
     (sequential) sweep is slightly smoother. When the bottleneck is
     serialization rather than a shared resource, the parallel packing does
     not distort the curve (the 64-thread point, run alone, confirms this).
+- **Two versions are two programs.** The place of the code in memory alone can change
+  the speed by [about 5 %](log.md#2026-12-31--how-exact-a-comparison-of-two-programs-is-901),
+  and it is the same in every round. So more rounds don't help, and a smaller difference
+  says little about a change. Count instructions and cache misses for small changes, and
+  measure the time of several changes together. Build all versions in the same folder,
+  because its path can change the order of the code. `setarch -R` switches the random
+  addresses off and makes the runs steadier, but it doesn't change this limit.
+- **Checking a larger claim.** The 5 % were measured with `ib_perf1` and one thread.
+  Before you claim a gain in time for another workload, measure how much the order of
+  the code does there:
+
+  1. Build the library of each version once, and link the benchmark with it in a few
+     orders. This takes a second for each, because nothing is compiled again:
+
+     ```sh
+     cargo rustc --profile release-lto -p innodb-capi --crate-type staticlib
+     gcc -fuse-ld=lld '-Wl,--shuffle-sections=.text._*=SEED' \
+         bench.o target/release-lto/libinnodb.a -lz -lpthread -lm -ldl -lrt -o bench-SEED
+     ```
+
+     Each `SEED` above 0 gives another order of the functions. The pattern leaves out
+     those that the compiler has marked as rare, which stay together.
+     If `lld` isn't installed, Rust has one: add
+     `-B$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld`.
+  2. Measure all programs of both versions in one round, in random order. Six orders of
+     each version are a good start.
+  3. Compare the medians of the orders. The change is faster if nearly all orders of the
+     new version are faster than nearly all orders of the old one. If the two groups
+     overlap a lot, the result is open.
+
+  Shuffled programs are slower than normal ones, by 7 to 10 % for inserts. So compare
+  them only with each other, and take the absolute numbers from the normal programs.
 - **Hardware.** Record the machine (core count, etc.) in each log entry.
 
 ## The two states of an SSD

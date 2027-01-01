@@ -10,6 +10,62 @@ numbers can't be compared with these.
 
 ---
 
+## 2026-12-31 — How exact a comparison of two programs is (#901)
+
+**What was measured:** how much `ib_perf1` changes if only the place of the machine code changes, and not the code
+([issue #901](https://github.com/inno-rs/inno-rs/issues/901)). Beside that, four commits with and without random addresses.
+**Commit:** 5ad79791 for the orders of the code, and 4309a06a, 6b031ac3, 78985edf and 5ad79791.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files in memory (`/tmp`). The load average was between 0.7 and 1.4.
+**Build:** `--profile release-lto`, all four commits in the same folder. For the orders, `lld` linked one and the same library ten times: as it is, with 16, 1 040 or 4 128 unused
+bytes in front of the code, and six times with the functions in a random order, except for those that the compiler had marked as rare.
+**Method:** all programs in random order in each round, one thread on one CPU, 640 000 rows, a pool of 512 MB. Six rounds for the orders, ten for the commits. All values are medians,
+with the lowest and the highest.
+
+Rows per second with the same code in another order:
+
+|Order|insert|copy|join|
+|---|---:|---:|---:|
+| as the linker puts it | 389 107 (385 446 to 391 695) | 300 376 (298 213 to 306 813) | 1 098 886 (1 089 397 to 1 108 152) |
+| 16 bytes in front | 382 822 (379 098 to 390 047) | 298 409 (293 357 to 306 367) | 1 104 581 (1 100 513 to 1 120 795) |
+| 1 040 bytes in front | 373 904 (369 500 to 380 322) | 291 422 (288 719 to 300 055) | 1 115 140 (1 100 666 to 1 123 122) |
+| 4 128 bytes in front | 386 012 (372 241 to 387 759) | 299 323 (292 034 to 303 740) | 1 102 622 (1 085 401 to 1 113 454) |
+| random order 1 | 358 005 (352 004 to 363 507) | 282 726 (280 028 to 289 242) | 1 102 190 (1 097 942 to 1 103 806) |
+| random order 2 | 353 504 (345 094 to 360 796) | 277 222 (265 724 to 283 698) | 1 124 320 (1 111 893 to 1 145 041) |
+| random order 3 | 350 873 (338 474 to 355 358) | 274 819 (267 832 to 282 458) | 1 068 342 (1 062 433 to 1 070 037) |
+| random order 4 | 357 113 (353 072 to 364 071) | 280 186 (277 352 to 286 604) | 1 120 546 (1 109 693 to 1 127 245) |
+| random order 5 | 351 940 (345 781 to 359 774) | 277 299 (275 074 to 283 102) | 1 106 058 (1 102 152 to 1 118 709) |
+| random order 6 | 361 814 (358 368 to 366 537) | 285 530 (280 555 to 288 533) | 1 125 968 (1 120 662 to 1 137 717) |
+
+Rows per second of the four commits. With fixed addresses, each run was started with `setarch -R`:
+
+|Commit|Addresses|insert|copy|join|
+|---|---|---:|---:|---:|
+| 4309a06a | random | 385 490 (383 239 to 386 130) | 298 884 (297 928 to 301 711) | 1 138 795 (1 123 850 to 1 146 469) |
+| 4309a06a | fixed | 385 386 (383 959 to 386 620) | 299 058 (297 155 to 299 410) | 1 135 951 (1 131 624 to 1 142 500) |
+| 6b031ac3 | random | 388 103 (385 593 to 390 003) | 299 458 (297 715 to 300 473) | 1 158 493 (1 148 419 to 1 161 611) |
+| 6b031ac3 | fixed | 387 025 (386 142 to 388 738) | 299 693 (298 923 to 300 184) | 1 156 693 (1 150 680 to 1 161 451) |
+| 78985edf | random | 380 929 (378 481 to 382 296) | 297 586 (293 868 to 299 775) | 1 096 232 (1 087 503 to 1 101 674) |
+| 78985edf | fixed | 381 043 (380 332 to 382 150) | 298 369 (297 643 to 299 183) | 1 097 280 (1 084 070 to 1 099 235) |
+| 5ad79791 | random | 387 394 (383 888 to 391 849) | 298 628 (297 453 to 300 399) | 1 112 294 (952 048 to 1 123 430) |
+| 5ad79791 | fixed | 390 559 (390 330 to 391 488) | 299 863 (299 356 to 300 795) | 1 111 444 (1 101 464 to 1 116 134) |
+
+- **Moved by a few bytes**, the same code differs by up to 4 % for inserts, 3 % for copies and 1.5 % for joins. The program with 16 more bytes has its functions at the same places as
+  the first one, and still differs by 1.6 % for inserts. So much is left even with six rounds.
+- **In a random order**, the code does 7 to 10 % fewer inserts than in the order of the compiler. Among themselves, the six orders differ by 3 % for inserts, 4 % for copies and 5 % for joins.
+  A commit changes less than that, but it can also change the order.
+- **So a difference of less than about 5 % between two programs says little about a change**, also if it is there in every round, because the order is the same in every round. More rounds don't help.
+  This also holds for the single changes in the older entries.
+- **Fixed addresses** make the runs steadier: the inserts of 5ad79791 differ by 0.3 % from run to run instead of 2.1 %. The medians stay within 1 %. The effect of the order remains, because it is part
+  of the program.
+- **Some joins were slow:** 4 of 10 runs of 5ad79791 with random addresses made about 955 000 rows per second instead of 1 115 000, and none with fixed ones. Earlier on this day it was 3 of 10. The pool had no huge pages in
+  any run that was looked at, and as many page faults in slow runs as in fast ones. Presumably some addresses are bad for this program, but which ones is open.
+- **No loss of inserts after 4309a06a:** an earlier run showed 4 % fewer inserts for 5ad79791 than for 4309a06a, in all ten rounds. The program of 4309a06a came from another folder then. Built
+  again from the same commit, it has its functions in another order, and both commits are the same within 1 %. Joins are 2 % slower, which is less than what the order can do.
+
+**Not measured:** other workloads, several threads, builds with a profile, and how much the folder alone changes. How to compare two versions is in [Benchmarking](benchmarking.md#method).
+
+---
+
 ## 2026-12-31 — Both engines with a profile of the same runs (#901)
 
 **What was measured:** `ib_perf1` with this engine and InnoDB 1.0.6, each as usual and with a profile of a run
