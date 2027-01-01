@@ -121,6 +121,11 @@ fn run(
 /// The environment variable with the name of the bug to switch on.
 const PLANT_BUG: &str = "INNODB_SHUTTLE_PLANT_BUG";
 
+/// Whether this process is to run with a planted bug.
+pub(crate) fn some_bug_is_planted() -> bool {
+    env::var_os(PLANT_BUG).is_some()
+}
+
 /// Whether this process is to run with the planted bug `bug`.
 pub(crate) fn bug_is_planted(bug: &str) -> bool {
     static PLANTED: OnceLock<Option<String>> = OnceLock::new();

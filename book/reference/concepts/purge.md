@@ -97,6 +97,12 @@ Each segment has a hint with the number of its oldest log that purge has not rea
 reads it without the segment's mutex. So it looks only into the segments that have
 something to do, not into all of them after each commit.
 
+At the start of a batch, right after purge has opened its view, it puts the hints below
+`low_limit_no` into a heap. From then on, the first entry of the heap is the next log, and purge
+doesn't look at all segments for each log. What commits add during the batch has a higher number
+and waits for the next batch, so the heap belongs to purge alone and needs no lock. MySQL 8.0
+has such a queue as well, but shares it with the commits, under a mutex.
+
 #### Reading the next log without the mutex
 
 In 1.0.6, purge locks the mutex of the rollback segment to learn where the oldest log is, and

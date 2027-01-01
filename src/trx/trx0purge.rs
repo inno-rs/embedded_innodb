@@ -13,6 +13,8 @@
 //! Page writes are redo-logged through the mini-transaction, as in 1.0.6.
 
 use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, binary_heap::PeekMut},
     future::Future,
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
@@ -61,7 +63,8 @@ use crate::{
 };
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
-    read::read0read::shuttle_tests, tests::test0shuttle::bug_is_planted,
+    read::read0read::shuttle_tests,
+    tests::test0shuttle::{bug_is_planted, some_bug_is_planted},
 };
 
 /// `trx_purge_add_update_undo_to_history`: puts the update undo log of a
@@ -185,6 +188,10 @@ struct PurgeInner {
     /// has no delete marks: the dummy record).
     page_no: PageNo,
     offset: usize,
+    /// The rollback segments with a log that this batch may purge: the number of
+    /// the oldest one, and the id of the segment. [`TrxPurge::find_oldest`]
+    /// fills it for each batch.
+    oldest: BinaryHeap<Reverse<(u64, usize)>>,
     n_pages_handled: u64,
     handle_limit: u64,
     /// The batches since the history was last cut, and `n_pages_handled` at
@@ -408,6 +415,15 @@ impl Truncation {
     }
 }
 
+/// The numbers of the logs that a batch with `view` may purge are below this.
+fn purge_limit(view: &ReadView) -> u64 {
+    #[cfg(all(test, innodb_shuttle))]
+    if bug_is_planted(shuttle_tests::NO_LIMIT) {
+        return u64::MAX;
+    }
+    view.low_limit_no
+}
+
 /// Releases all pages but `page`, if that is latched.
 fn release_others<IO: FspIo + ?Sized>(io: &mut IO, page: PageId) {
     if io.savepoint() > 1 || io.page_latch(page).is_none() {
@@ -461,6 +477,7 @@ impl TrxPurge {
                     purge_undo_no: 0,
                     page_no: FILL_NULL,
                     offset: 0,
+                    oldest: BinaryHeap::with_capacity(sys.rseg_ids().len()),
                     n_pages_handled: 0,
                     handle_limit: PURGE_BATCH_PAGES,
                     n_uncut_batches: 0,
@@ -535,6 +552,8 @@ impl TrxPurge {
         io: &mut IO,
         p: &mut PurgeInner,
     ) -> Result<(), Stop> {
+        #[cfg(debug_assertions)]
+        self.check_oldest(p);
         let hint = self.sys.rseg_hint(p.rseg_id)?;
         let space = self.sys.rseg_space(p.rseg_id)?;
         let log = hint.oldest().ok_or(DbErr::Corruption)?;
@@ -578,8 +597,39 @@ impl TrxPurge {
         }
         // Before the page is released.
         hint.set_oldest(newer);
+        // The segment was the first when this log was chosen. What has come since
+        // has a higher number.
+        if let Some(mut first) = p.oldest.peek_mut() {
+            match newer.filter(|log| log.trx_no < purge_limit(&p.view)) {
+                Some(log) => first.0.0 = log.trx_no,
+                None => drop(PeekMut::pop(first)),
+            }
+        }
         self.sys.shared.n_uncut_logs.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// The numbers of the oldest unpurged logs that `view` allows to purge, with
+    /// the ids of their rollback segments.
+    fn oldest_logs(
+        &self,
+        view: &ReadView,
+    ) -> impl Iterator<Item = Reverse<(u64, usize)>> {
+        let limit = purge_limit(view);
+        let hints = self.sys.rseg_hints();
+        hints
+            .map(|(id, hint)| Reverse((hint.oldest_no(), id)))
+            .filter(move |log| log.0.0 < limit)
+    }
+
+    /// Fills [`PurgeInner::oldest`] at the start of a batch, when its view is
+    /// open. All logs below the view's `low_limit_no` are in the hints then
+    /// ([`RsegHint`](crate::trx::trx0rseg::RsegHint)), so no commit has to enter
+    /// its log here. MySQL 8.0 keeps its queue (`purge_sys->purge_queue`) from
+    /// batch to batch, and commits share it, with a mutex.
+    fn find_oldest(&self, p: &mut PurgeInner, view: &ReadView) {
+        p.oldest.clear();
+        p.oldest.extend(self.oldest_logs(view));
     }
 
     /// `trx_purge_choose_next_log`: the oldest unpurged log over all
@@ -592,18 +642,9 @@ impl TrxPurge {
         io: &mut IO,
         p: &mut PurgeInner,
     ) -> Result<(), Stop> {
-        let oldest = self
-            .sys
-            .rseg_hints()
-            .map(|(id, hint)| (hint.oldest_no(), id))
-            .min();
-        let limit = p.view.low_limit_no;
-        #[cfg(all(test, innodb_shuttle))]
-        let limit = match bug_is_planted(shuttle_tests::NO_LIMIT) {
-            true => u64::MAX,
-            false => limit,
-        };
-        let Some((trx_no, id)) = oldest.filter(|o| o.0 < limit) else {
+        #[cfg(debug_assertions)]
+        self.check_oldest(p);
+        let Some(&Reverse((trx_no, id))) = p.oldest.peek() else {
             return Ok(());
         };
         let space = self.sys.rseg_space(id)?;
@@ -632,6 +673,23 @@ impl TrxPurge {
         p.page_no = pos.page_no;
         p.offset = pos.offset;
         Ok(())
+    }
+
+    /// Compares the first entry of the heap with a search of all segments, and
+    /// with the segment that purge reads. For equal numbers, the search takes the
+    /// segment with the lowest id.
+    #[cfg(debug_assertions)]
+    fn check_oldest(&self, p: &PurgeInner) {
+        // A planted bug has to show what it does to purge.
+        #[cfg(all(test, innodb_shuttle))]
+        if some_bug_is_planted() {
+            return;
+        }
+        let first = p.oldest.peek().copied();
+        assert_eq!(first, self.oldest_logs(&p.view).max(), "the oldest log");
+        if p.next_stored {
+            assert_eq!(first.map(|log| log.0.1), Some(p.rseg_id));
+        }
     }
 
     /// Passes the record that is done, and fetches the next one that needs
@@ -881,7 +939,21 @@ impl TrxPurge {
         self.advance_retention();
         let (old, view) = {
             let mut p = self.inner.lock();
+            #[cfg(all(test, innodb_shuttle))]
+            let early = bug_is_planted(shuttle_tests::EARLY_HEAP).then(|| {
+                let hints = self.sys.rseg_hints();
+                let logs = hints.map(|(id, h)| Reverse((h.oldest_no(), id)));
+                let logs: Vec<_> = logs.collect();
+                shuttle_tests::let_others_run(20);
+                logs
+            });
             let v = self.sys.purge_view_open();
+            self.find_oldest(&mut p, &v);
+            #[cfg(all(test, innodb_shuttle))]
+            if let Some(mut logs) = early {
+                logs.retain(|log| log.0.0 < v.low_limit_no);
+                p.oldest = logs.into();
+            }
             p.view = v.clone();
             p.state = PurgeState::On;
             p.handle_limit = p.n_pages_handled + PURGE_BATCH_PAGES;

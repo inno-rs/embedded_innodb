@@ -993,6 +993,8 @@ pub(crate) const VIEW_CLOSED_EARLY: &str = "view_closed_early";
 pub(crate) const VIEW_CLOSED_LATE: &str = "view_closed_late";
 /// Purge chooses the next log without a look at its view, as 1.0.6 does.
 pub(crate) const NO_LIMIT: &str = "no_limit";
+/// Purge looks for the oldest log of each segment before it opens its view.
+pub(crate) const EARLY_HEAP: &str = "early_heap";
 /// A step of purge that has to wait for the next log passes one more log when it
 /// is repeated.
 pub(crate) const PASSED_TWICE: &str = "passed_twice";
@@ -1118,7 +1120,15 @@ fn end_test_finds(bug: &str) {
 #[test]
 fn planted_no_limit_is_found() {
     let test = concat!(module_path!(), "::purge_meets_commits");
-    assert_bug_shows(test, NO_LIMIT, &[WRONG_ORDER, OVERLOOKED]);
+    // Or the heap names a log that purge has already passed.
+    let shows = [WRONG_ORDER, OVERLOOKED, "Corruption"];
+    assert_bug_shows(test, NO_LIMIT, &shows);
+}
+
+#[test]
+fn planted_early_heap_is_found() {
+    let test = concat!(module_path!(), "::purge_meets_commits");
+    assert_bug_shows(test, EARLY_HEAP, &[WRONG_ORDER, OVERLOOKED]);
 }
 
 #[test]
