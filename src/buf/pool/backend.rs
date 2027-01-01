@@ -746,6 +746,7 @@ impl<B: PoolBackend> Pool<B> {
     }
 
     /// `id`, which the caller has latched in `b`, is used.
+    #[inline(always)]
     fn accessed(&self, id: PageId, b: DescId, for_rows: bool) {
         // The pages that a scan with a budget needs come from its tasks. What
         // the linear way reads wouldn't count for the budget.
@@ -899,11 +900,13 @@ impl<B: PoolBackend> Pool<B> {
     /// `buf_page_set_accessed_make_young` (L-HIT: called with no pool lock
     /// held). Returns the time of the page's first access, 0 if this is it.
     /// `for_rows`: [`GetMode::ForRows`].
+    #[inline(always)]
     fn touch(&self, b: DescId, for_rows: bool) -> u32 {
         let base = self.base();
-        let first = base.core.meta(b).access_time.load(Ordering::Relaxed);
+        let m = base.core.meta(b);
+        let first = m.access_time.load(Ordering::Relaxed);
         // A page of a scan stays where it is on the list.
-        let is_young = if base.core.meta(b).has_flag(F_OWN) {
+        let is_young = if m.has_flag(F_OWN) {
             base.own_page_used(b);
             false
         } else if for_rows && self.is_leaf(b) && base.others_use_pool() {
