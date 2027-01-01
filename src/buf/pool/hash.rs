@@ -1,7 +1,7 @@
 //! `HashPool`: the classic buffer pool (design section 4).
 //!
 //! ```text
-//! frames:  one UNIV_PAGE_SIZE-aligned allocation of N frames  (PoolCore)
+//! frames:  one allocation of N frames, in huge pages if possible (PoolCore)
 //! words:   [PageWord; N]                                     (PoolCore)
 //! meta:    [FrameMeta; N]  (fix count, LSNs, flags, LRU clock) (PoolCore)
 //! hash:    [CachePadded<RwLock<HashMap<PageId, DescId>>>; S]

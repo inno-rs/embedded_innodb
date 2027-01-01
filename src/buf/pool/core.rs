@@ -2,7 +2,7 @@
 //! talk to (state words, frames, descriptors, the parking lot, counters).
 
 use std::{
-    alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error},
+    alloc::{Layout, alloc, dealloc, handle_alloc_error},
     cell::UnsafeCell,
     ptr::NonNull,
     sync::{
@@ -77,20 +77,35 @@ unsafe impl Send for FrameArray {}
 // SAFETY: as above; `&FrameArray` only hands out raw pointers.
 unsafe impl Sync for FrameArray {}
 
+/// The size of a huge page, with normal pages of 4 KB.
+const HUGE_PAGE: usize = 2 << 20;
+
 impl FrameArray {
+    /// Large arrays begin at a huge page.
     fn layout(n: usize) -> Layout {
-        Layout::from_size_align(
-            n.max(1).checked_mul(UNIV_PAGE_SIZE).expect("pool size overflow"),
-            UNIV_PAGE_SIZE,
-        )
-        .expect("frame layout")
+        let size =
+            n.max(1).checked_mul(UNIV_PAGE_SIZE).expect("pool size overflow");
+        let align = if size < HUGE_PAGE { UNIV_PAGE_SIZE } else { HUGE_PAGE };
+        Layout::from_size_align(size, align).expect("frame layout")
     }
 
     pub(crate) fn new(n: usize) -> Self {
         let layout = Self::layout(n);
         // SAFETY: the layout has a non-zero size.
-        let p = unsafe { alloc_zeroed(layout) };
+        let p = unsafe { alloc(layout) };
         let Some(ptr) = NonNull::new(p) else { handle_alloc_error(layout) };
+        // With huge pages the processor finds more addresses in its TLB. They
+        // have to be asked for before the memory is first written. If the
+        // system has none, the frames stay in small pages.
+        #[cfg(all(target_os = "linux", not(miri)))]
+        if layout.size() >= HUGE_PAGE {
+            let len = layout.size() / HUGE_PAGE * HUGE_PAGE;
+            // SAFETY: the range is inside the allocation and begins at a page
+            // of the system. The advice doesn't change what is in it.
+            unsafe { libc::madvise(p.cast(), len, libc::MADV_HUGEPAGE) };
+        }
+        // SAFETY: the allocation has this size, and nobody else knows it yet.
+        unsafe { p.write_bytes(0, layout.size()) };
         Self { ptr, n }
     }
 
