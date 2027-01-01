@@ -191,6 +191,11 @@ pub struct UndoField<'a> {
 }
 
 impl<'a> UndoField<'a> {
+    /// At least its bytes in an undo record, with its position and its length.
+    pub(crate) fn max_undo_len(&self) -> usize {
+        10 + self.data.map_or(0, <[u8]>::len)
+    }
+
     /// A non-NULL, locally stored field.
     pub fn new(data: &'a [u8]) -> Self {
         UndoField { data: Some(data), ext: false, orig_len: 0 }
@@ -259,6 +264,24 @@ pub struct ModifyRec<'a> {
 }
 
 impl ModifyRec<'_> {
+    /// At least the bytes that [`trx_undo_page_report_modify`] asks for, if no
+    /// column is stored externally. `None` if a field doesn't exist.
+    pub(crate) fn max_undo_len(&self, op: ModifyOp<'_>) -> Option<usize> {
+        let len = |i: usize| self.fields.get(i).map(UndoField::max_undo_len);
+        let updated = match op {
+            ModifyOp::DelMark => &[],
+            ModifyOp::Update(fields) => fields,
+        };
+        let mut n = 100;
+        for i in 0..self.n_unique {
+            n += len(i)?;
+        }
+        for &i in updated.iter().chain(&self.ord_fields) {
+            n += len(i)?;
+        }
+        Some(n)
+    }
+
     /// `rec_get_deleted_flag`.
     pub fn is_deleted(&self) -> bool {
         self.info_bits & REC_INFO_DELETED_FLAG != 0
@@ -654,11 +677,16 @@ impl NewUndoRec {
         })
     }
 
-    /// Whether it fits on an undo page that is free from offset `free`, with the
-    /// margin of `trx_undo_left`.
+    /// Whether it fits on an undo page that is free from offset `free`.
     pub(crate) fn fits(&self, free: usize) -> bool {
-        free + self.body.len() + 4 + 10 + FIL_PAGE_DATA_END <= UNIV_PAGE_SIZE
+        undo_page_has_room(free, self.body.len() + 4)
     }
+}
+
+/// Whether `len` bytes fit on an undo page that is free from offset `free`, with
+/// the margin of `trx_undo_left`.
+pub(crate) fn undo_page_has_room(free: usize, len: usize) -> bool {
+    free + len + 10 + FIL_PAGE_DATA_END <= UNIV_PAGE_SIZE
 }
 
 /// Adds the undo record with the bytes `body` ([`NewUndoRec::body`]) at the end

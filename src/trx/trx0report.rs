@@ -7,6 +7,10 @@
 //! needs, and may stop. [`Trx::undo_write`] writes it and can't stop any more.
 //! In between, the caller finds out whether it can do the rest.
 //!
+//! A caller that already knows that uses [`Trx::undo_insert`] or
+//! [`Trx::undo_modify`]. They put the record straight into its page, if the
+//! transaction has its log and the page has room.
+//!
 //! No mutex is held in between. Only the statement that runs changes the undo
 //! logs of its transaction, and the pages stay latched: the last one of the log
 //! or that of a cached segment, or else the header pages of the rollback segment
@@ -22,7 +26,9 @@ use crate::{
     mtr::mtr0stop::Stop,
     trx::{
         trx0rec::{
-            ExtPrefix, ModifyOp, ModifyRec, NewUndoRec, RollPtr, UndoField,
+            ExtPrefix, ModifyOp, ModifyRec, ModifyReported, NewUndoRec,
+            NoExtern, RollPtr, UndoField, trx_undo_page_report_insert,
+            trx_undo_page_report_modify, undo_page_has_room,
         },
         trx0rseg::{RsegPages, TrxRseg},
         trx0trx::{Trx, TrxUndoLogs},
@@ -30,9 +36,10 @@ use crate::{
         trx0undo::{
             TrxUndo, TrxUndoType, trx_undo_add_rec, trx_undo_create,
             trx_undo_mark_as_dict_operation, trx_undo_start_cached,
-            trx_undo_start_in_cached, undo_page,
+            trx_undo_start_in_cached, undo_page, undo_page_mut,
         },
     },
+    ut::ut0probe::probe,
 };
 #[cfg(all(test, innodb_shuttle))]
 use crate::{row::row0shuttle_tests, tests::test0shuttle::bug_is_planted};
@@ -156,6 +163,119 @@ impl Trx {
             table_id,
             self.undo_rec_of_insert(table_id, key)?,
         )
+    }
+
+    /// Writes the undo record of an insert, like [`Self::undo_reserve_insert`]
+    /// and [`Self::undo_write`] together. `None` if it had to wait: then nothing
+    /// has changed.
+    pub(crate) fn undo_insert<IO: FspIo + ?Sized>(
+        &self,
+        io: &mut IO,
+        table_id: u64,
+        key: &[UndoField<'_>],
+    ) -> Option<Result<RollPtr, DbErr>> {
+        let len = key.iter().map(UndoField::max_undo_len).sum::<usize>() + 100;
+        let put =
+            self.undo_put(io, table_id, TrxUndoType::Insert, len, |p, no| {
+                let r = trx_undo_page_report_insert(p, no, table_id, key)?;
+                Ok(r.map(|offset| ModifyReported { offset, del_marks: false }))
+            });
+        if let Some(put) = put.ok()? {
+            return Some(put);
+        }
+        let plan = self.undo_reserve_insert(io, table_id, key).ok()?;
+        Some(self.undo_write(io, plan))
+    }
+
+    /// [`Self::undo_insert`] for an update or a delete mark of `rec`, which has
+    /// no column that is stored externally.
+    pub(crate) fn undo_modify<IO: FspIo + ?Sized>(
+        &self,
+        io: &mut IO,
+        table_id: u64,
+        rec: &ModifyRec<'_>,
+        op: ModifyOp<'_>,
+        cmpl_info: u8,
+    ) -> Option<Result<RollPtr, DbErr>> {
+        let (id, ext, t) = (self.id(), &mut NoExtern, TrxUndoType::Update);
+        let len = rec.max_undo_len(op)?;
+        let put = self.undo_put(io, table_id, t, len, |p, no| {
+            trx_undo_page_report_modify(
+                p, id, no, table_id, rec, op, cmpl_info, ext,
+            )
+        });
+        if let Some(put) = put.ok()? {
+            return Some(put);
+        }
+        let plan =
+            self.undo_reserve_modify(io, table_id, rec, op, cmpl_info, ext);
+        Some(self.undo_write(io, plan.ok()?))
+    }
+
+    /// Lets `write` put the next undo record straight into its page, if the
+    /// transaction has the log already and the page has room for `max_len`
+    /// bytes. Otherwise `None`. It stops if it doesn't get the page. In both cases
+    /// nothing has changed. After the first byte nothing waits, and an error is
+    /// `Some`: the page counts as changed, and the caller has to stop the engine.
+    fn undo_put<IO: FspIo + ?Sized>(
+        &self,
+        io: &mut IO,
+        changed: u64,
+        undo_type: TrxUndoType,
+        max_len: usize,
+        write: impl FnOnce(&mut [u8], u64) -> Result<Option<ModifyReported>, DbErr>,
+    ) -> Result<Option<Result<RollPtr, DbErr>>, Stop> {
+        #[cfg(test)]
+        if is_planted(Plant::UndoPlanned)
+            || is_planted(Plant::UndoWrittenTwice)
+            || is_planted(Plant::UndoNotLogged)
+        {
+            return Ok(None);
+        }
+        let undo_no = {
+            let i = self.lock_inner();
+            // A dictionary operation may have to mark the log.
+            if i.state != TrxState::Active
+                || i.dict_operation != TrxDictOp::None
+            {
+                return Ok(None);
+            }
+            i.undo_no
+        };
+        let mut logs = self.undo_logs();
+        let Some(undo) = log_of(&mut logs, undo_type) else {
+            return Ok(None);
+        };
+        let was_half = io.has_half_change();
+        // Otherwise the self-check of a debug build finds the bytes first.
+        #[cfg(test)]
+        if is_planted(Plant::UndoPutFails) {
+            let mode = io.set_log_mode(MtrLogMode::MtrLogNone);
+            io.set_log_mode(mode);
+        }
+        let mut page = undo_page_mut(io, undo.space, undo.last_page_no)?;
+        // Before the first byte, because what is written after the last record
+        // isn't logged if the new one doesn't fit.
+        if !undo_page_has_room(page.page_free(), max_len) {
+            return Ok(None);
+        }
+        let rec = page.put_rec(|frame| write(frame, undo_no));
+        let ModifyReported { offset, del_marks } = match rec {
+            Ok(rec) => rec,
+            Err(e) => return Ok(Some(Err(e))),
+        };
+        undo.del_marks |= del_marks;
+        undo.empty = false;
+        undo.top_page_no = undo.last_page_no;
+        undo.top_offset = offset;
+        undo.top_undo_no = undo_no;
+        let roll_ptr = undo.roll_ptr(undo.last_page_no, offset);
+        drop(logs);
+        // The rollback finds that the row hasn't changed.
+        io.whole_after(was_half);
+        self.written(undo_no + 1, changed);
+        probe!(locked, UndoPut {});
+        Ok(Some(Ok(roll_ptr)))
     }
 
     /// The next undo record, for an insert.

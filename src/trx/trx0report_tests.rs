@@ -4,6 +4,10 @@
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     pin::{Pin, pin},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll, Waker},
 };
 
@@ -17,9 +21,14 @@ use crate::{
     innodb::innodb0types::{DbErr, PageId},
     lock::lock0trx::LockTrx,
     mtr::mtr0env::EnvMtr,
-    tests::test0rules::{Plant, plant},
+    tests::{
+        test0event::{Recorder, UndoPut},
+        test0rules::{Plant, plant},
+    },
     trx::{
-        trx0rec::{RollPtr, UndoField},
+        trx0rec::{
+            ModifyOp, ModifyRec, RollPtr, UPD_NODE_NO_ORD_CHANGE, UndoField,
+        },
         trx0roll::{RowUndo, UndoRecToApply},
         trx0trx::Trx,
     },
@@ -131,6 +140,87 @@ async fn an_undo_record_is_the_same_in_both_ways() {
     assert_eq!(free.0, waited.0);
     assert_eq!(free.2, waited.2);
     for (page_no, (a, b)) in free.1.iter().zip(&waited.1).enumerate() {
+        assert!(a == b, "page {page_no} is different");
+    }
+}
+
+/// Inserts, updates and delete marks in turn, whose records fill several pages.
+/// The pages, the log and the memory are the same whether the records go
+/// straight into their pages or not.
+#[tokio::test]
+async fn a_record_that_goes_straight_into_its_page_is_the_same() {
+    const N: usize = 300;
+    let mut results = Vec::new();
+    for way in [None, Some(Plant::UndoPlanned)] {
+        let events = Recorder::default();
+        let _listening = events.listen();
+        let n_put = Arc::new(AtomicUsize::new(0));
+        let n = n_put.clone();
+        let _ = events.pause_at(move |_: &UndoPut| {
+            n.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        let db = Db::create(256 << 10).await;
+        let trx = db.begin().await;
+        trx.get_id().await.unwrap();
+        plant(way);
+        let mut ptrs = Vec::new();
+        for i in 0..N {
+            let (key, old) = (key(i), key(i + 7));
+            let fields = vec![
+                UndoField::new(&key),
+                UndoField::new(&[0, 0, 0, 0, 0, 7]),
+                UndoField::new(&[0x80, 0, 0, 0, 6, 0, 0x56]),
+                UndoField::new(&old),
+                UndoField::null(),
+            ];
+            let rec = ModifyRec {
+                n_unique: 1,
+                info_bits: 0,
+                trx_id: 7,
+                roll_ptr: RollPtr::new(true, 0, 6, 0x56).to_u64(),
+                ord_part: vec![true, false, false, true, false],
+                ord_fields: vec![0, 3],
+                fields,
+            };
+            let _room = db.sys.io().room().await.unwrap();
+            let step = |m: &mut EnvMtr<'_>| {
+                let ptr = match i % 4 {
+                    0 | 1 => trx.undo_insert(m, 42, &rec.fields[..1]),
+                    2 => {
+                        let op = ModifyOp::Update(&[3, 4]);
+                        let cmpl = (i % 8 / 4) as u8 * UPD_NODE_NO_ORD_CHANGE;
+                        trx.undo_modify(m, 42, &rec, op, cmpl)
+                    }
+                    _ => trx.undo_modify(m, 42, &rec, ModifyOp::DelMark, 0),
+                };
+                Ok(ptr.expect("nobody else has the pages")?)
+            };
+            ptrs.push(db.sys.io().step(step).await.unwrap());
+        }
+        plant(None);
+        assert_eq!(trx.undo_no(), N as u64);
+        let logs = {
+            let logs = trx.undo_logs();
+            (logs.insert_undo.clone(), logs.update_undo.clone())
+        };
+        for log in [&logs.0, &logs.1] {
+            assert!(log.as_ref().unwrap().size > 3);
+        }
+        let mut pages = Vec::new();
+        let mut m = db.sys.io().mtr().await.unwrap();
+        for page_no in 0..100 {
+            pages.push(m.page(0, page_no).await.unwrap().to_vec());
+        }
+        m.commit().await.unwrap();
+        let n = n_put.load(Ordering::Relaxed);
+        results.push((ptrs, logs, db.fx.log.get_lsn(), pages, n));
+    }
+    let [put, planned] = results.try_into().unwrap();
+    assert!(put.4 > N * 3 / 4, "{} records", put.4);
+    assert_eq!(planned.4, 0);
+    assert_eq!((put.0, put.1, put.2), (planned.0, planned.1, planned.2));
+    for (page_no, (a, b)) in put.3.iter().zip(&planned.3).enumerate() {
         assert!(a == b, "page {page_no} is different");
     }
 }
