@@ -1786,6 +1786,7 @@ fn row_of(rt: &RowTable, row: &Tuple) -> Result<DTuple> {
 
 /// The value of column `col` of `rt` in `row`. It is NULL if the caller can't
 /// set the column, or `row` doesn't have it.
+#[inline]
 fn col_of<'a>(
     rt: &RowTable,
     col: usize,

@@ -2144,6 +2144,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         })
     }
 
+    #[inline]
     fn try_get<'p>(
         &'p self,
         id: PageId,
@@ -2288,6 +2289,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         self.base().core.set_read_hook(hook);
     }
 
+    #[inline]
     fn note_modification(
         &self,
         g: &mut PageWriteGuard<'_>,

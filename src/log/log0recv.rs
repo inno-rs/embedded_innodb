@@ -527,6 +527,7 @@ fn push_u16(out: &mut Vec<u8>, v: u16) {
 }
 
 /// `mlog_write_initial_log_record_fast` (include/mtr0log.ic).
+#[inline]
 fn push_initial(out: &mut Vec<u8>, ty: u8, space: u32, page_no: u32) {
     out.push(ty);
     mach_push_compressed(out, space);

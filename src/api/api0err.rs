@@ -324,6 +324,7 @@ impl Error {
     }
 
     /// An error with the given code and a context message.
+    #[cold]
     pub fn with_context(code: DbErr, context: impl Into<String>) -> Error {
         Error {
             code,
