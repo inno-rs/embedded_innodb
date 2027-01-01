@@ -117,15 +117,33 @@ pub(crate) fn btr_leaves_from<IO: BtrIo + ?Sized>(
     }
 }
 
-/// A copy of the leaf `page` of `index`, if it is still one. `io` must hold
+/// The leaf `to` of `index` and a copy of it, if it is still one. `io` must hold
 /// nothing.
+///
+/// `before`: it should be the one before that leaf, and is the last one that
+/// [`btr_leaves_from`] knows there. New leaves can come in between. `None`: too
+/// many of them.
 pub(crate) fn btr_copy_leaf<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
-    page: PageId,
-) -> Result<Vec<u8>, Stop> {
-    latch(io, index, page, Some(0))?;
-    Ok(frame(io, page)?.to_vec())
+    mut to: PageNo,
+    before: Option<PageNo>,
+) -> Result<Option<(PageNo, Vec<u8>)>, Stop> {
+    for _ in 0..=MAX_SPLITS {
+        let page = PageId { space_id: index.space, page_no: to };
+        latch(io, index, page, Some(0))?;
+        let p = frame(io, page)?;
+        let next = btr_page_get_next(p);
+        if before.is_none_or(|before| before == next) {
+            return Ok(Some((to, p.to_vec())));
+        }
+        io.release_page(page);
+        if next == FILL_NULL {
+            break;
+        }
+        to = next;
+    }
+    Ok(None)
 }
 
 /// The leaf of `key`, or `None` if the tree has only one page. As good as those
