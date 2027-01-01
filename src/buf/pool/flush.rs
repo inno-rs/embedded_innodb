@@ -96,20 +96,30 @@ impl FlushList {
         self.lock().1.first().map(|&(l, _)| l)
     }
 
-    /// `buf_flush_note_modification`. The caller holds X on `b`.
+    /// `buf_flush_note_modification` for each of `pages`, under one lock. The
+    /// caller holds X on them.
     #[inline]
-    pub fn note(&self, core: &PoolCore, b: DescId, start: Lsn, end: Lsn) {
-        let m = core.meta(b);
+    pub fn note(
+        &self,
+        core: &PoolCore,
+        pages: impl Iterator<Item = DescId>,
+        start: Lsn,
+        end: Lsn,
+    ) {
         let (_t, mut set) = self.lock();
-        let newest = m.newest().max(end);
-        m.newest_modification.store(newest, Ordering::Release);
-        m.forget_passed();
-        if m.oldest() == 0 {
-            m.oldest_modification.store(start, Ordering::Release);
-            m.set_flag(F_IN_FLUSH_LIST);
-            set.insert((start, b));
+        for b in pages {
+            let m = core.meta(b);
+            let newest = m.newest().max(end);
+            m.newest_modification.store(newest, Ordering::Release);
+            m.forget_passed();
+            if m.oldest() == 0 {
+                m.oldest_modification.store(start, Ordering::Release);
+                m.set_flag(F_IN_FLUSH_LIST);
+                set.insert((start, b));
+            }
+            let page = m.page_id().unwrap();
+            probe!(locked, PageChanged { page, start, end });
         }
-        probe!(locked, PageChanged { page: m.page_id().unwrap(), start, end });
     }
 
     /// Up to `n` dirty pages with `oldest_modification < lsn`, oldest

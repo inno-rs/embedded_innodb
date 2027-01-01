@@ -609,17 +609,27 @@ pub trait BufferPool: Send + Sync + 'static {
 
     // ---- mtr hooks (3.4) ----
 
-    /// Record a modification made under `g`'s X latch by an mtr covering
-    /// LSNs `start..end` (`buf_flush_note_modification`): sets
+    /// Record the modifications made under the X latches of `pages` by an mtr
+    /// covering LSNs `start..end` (`buf_flush_note_modification`): sets
     /// `newest_modification = end` and the frame's `FIL_PAGE_LSN`; a clean
     /// page also gets `oldest_modification = start` and joins the flush
-    /// list.
+    /// list. That list is locked once for all of them.
+    fn note_modifications(
+        &self,
+        pages: &mut dyn Iterator<Item = &mut PageWriteGuard<'_>>,
+        start: Lsn,
+        end: Lsn,
+    );
+
+    /// [`Self::note_modifications`] of one page.
     fn note_modification(
         &self,
         g: &mut PageWriteGuard<'_>,
         start: Lsn,
         end: Lsn,
-    );
+    ) {
+        self.note_modifications(&mut std::iter::once(g), start, end);
+    }
 
     /// `buf_block_modify_clock_inc`.
     fn modify_clock_inc(&self, g: &PageWriteGuard<'_>);

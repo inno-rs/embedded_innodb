@@ -125,8 +125,9 @@ mod scripted {
                 fn begin_scan(n_leaves: usize) -> Option<ScanPages>;
                 fn now_ms() -> u32;
                 fn set_read_hook(hook: Option<Arc<dyn ReadHook>>) -> ();
-                fn note_modification(
-                    g: &mut PageWriteGuard<'_>, start: Lsn, end: Lsn
+                fn note_modifications(
+                    pages: &mut dyn Iterator<Item = &mut PageWriteGuard<'_>>,
+                    start: Lsn, end: Lsn
                 ) -> ();
                 fn modify_clock_inc(g: &PageWriteGuard<'_>) -> ();
                 fn oldest_modification() -> Option<Lsn>;

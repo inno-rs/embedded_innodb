@@ -2297,22 +2297,25 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
     }
 
     #[inline]
-    fn note_modification(
+    fn note_modifications(
         &self,
-        g: &mut PageWriteGuard<'_>,
+        pages: &mut dyn Iterator<Item = &mut PageWriteGuard<'_>>,
         start: Lsn,
         end: Lsn,
     ) {
         let PoolBase { core, flush, .. } = self.base();
-        assert!(
-            std::ptr::eq(g.core(), core),
-            "note_modification: guard of another pool"
-        );
         debug_assert!(start <= end);
-        let f = g.bytes_mut_internal();
-        set!(Unlogged(f), FilHeader, lsn, end);
-        flush.list.note(core, g.desc(), start, end);
-        g.clear_dirty();
+        let pages = pages.map(|g| {
+            assert!(
+                std::ptr::eq(g.core(), core),
+                "note_modifications: guard of another pool"
+            );
+            let f = g.bytes_mut_internal();
+            set!(Unlogged(f), FilHeader, lsn, end);
+            g.clear_dirty();
+            g.desc()
+        });
+        flush.list.note(core, pages, start, end);
     }
 
     fn modify_clock_inc(&self, g: &PageWriteGuard<'_>) {
