@@ -152,7 +152,7 @@ matches the reference layout.
 | `btr/btr0btr.c` | 3,801 |
 | `btr/btr0cur.c` | 4,951 |
 | `btr/btr0pcur.c` | 556 |
-| `btr/btr0sea.c` | 1,926 (adaptive hash: optional, can be stubbed off with `adaptive_hash_index=false`) |
+| `btr/btr0sea.c` | 1,926 (adaptive hash: optional; 1.0.6 turns it off with `adaptive_hash_index=true`, because it takes the setting the wrong way round, see `API.md`) |
 | `page/page0cur.c`, `page/page0page.c` | 4,630 (from L0) |
 | `page/page0zip.c` | 4,713 (codec ported in `src/page/page0zip*.rs`, oracle-checked; `page_zip_reorganize` and the zip branches of page0page/page0cur ported with redo and recovery; the B-tree integration pending) |
 
