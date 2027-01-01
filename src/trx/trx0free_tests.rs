@@ -25,7 +25,7 @@ use crate::{
         test0pool::{BIG_SPACE_POOL, PoolFixture, PoolOpts},
     },
     trx::{
-        trx0purge::{PurgeRec, RowPurge, TrxPurge},
+        trx0purge::{MAX_FREED, PurgeRec, RowPurge, TrxPurge},
         trx0rec::{
             ModifyOp, ModifyRec, NoExtern, RollPtr, UPD_NODE_NO_ORD_CHANGE,
             UndoField,
@@ -293,6 +293,71 @@ async fn a_crash_while_an_undo_segment_is_freed(#[case] op: &str) {
         let db = Db::start(files, BUF).await;
         db.clean_up_recovered().await;
         assert_eq!(db.purge().await, 0, "purged again after step {i}");
+        assert_eq!(db.used().await, empty, "after step {i}");
+    }
+}
+
+/// The cut frees [`MAX_FREED`] undo segments in one mini-transaction. If the
+/// engine dies after any of these, or in the middle of the log of one, the next
+/// purge frees the rest.
+#[tokio::test]
+async fn a_crash_while_undo_segments_are_freed_together() {
+    const BUF: usize = 256 << 10;
+    const SEGMENTS: usize = 3 * MAX_FREED + 1;
+    let db = Db::create(BUF).await;
+    let empty = db.used().await;
+    for _ in 0..SEGMENTS {
+        let trx = db.begin().await;
+        // So large that no other log comes into the same segment.
+        update(&trx, false, 13_000).await;
+        trx.commit().await.unwrap();
+    }
+    let before = db.files().await;
+    let begin = db.fx.log.get_lsn();
+    let purge = async { assert_eq!(db.purge().await, 0) };
+    let mut files = db.files_after_each_step(purge).await;
+    assert_eq!(db.used().await, empty);
+    // Each group is one step, and the last one may only find the end.
+    assert!((4..=5).contains(&files.len()), "{} steps", files.len());
+    let bytes = (db.fx.log.get_lsn() - begin) / 4;
+    println!("{bytes} bytes of log for each group");
+    assert!(bytes < 8 << 10, "{bytes}");
+
+    // The log as it is if only a part of a group's last blocks has come to the
+    // disk. No page has been written since.
+    files.insert(0, before);
+    let mut n_torn = 0;
+    for i in 1..files.len() {
+        let read = |dir: &TempDir| {
+            std::fs::read(dir.path().join("ib_logfile0")).unwrap()
+        };
+        let (old, mut log) = (read(&files[i - 1]), read(&files[i]));
+        let changed: Vec<usize> = (0..log.len() / 512)
+            .filter(|b| old[b * 512..][..512] != log[b * 512..][..512])
+            .collect();
+        for b in &changed[changed.len() / 2..] {
+            let block = b * 512..(b + 1) * 512;
+            log[block.clone()].copy_from_slice(&old[block]);
+        }
+        if changed.len() > 1 {
+            n_torn += 1;
+            let dir = tempfile::tempdir().unwrap();
+            for f in std::fs::read_dir(files[i].path()).unwrap() {
+                let f = f.unwrap();
+                std::fs::copy(f.path(), dir.path().join(f.file_name()))
+                    .unwrap();
+            }
+            std::fs::write(dir.path().join("ib_logfile0"), log).unwrap();
+            let db = Db::start(dir, BUF).await;
+            assert!(db.sys.history_len() > 0, "nothing was torn in step {i}");
+            assert_eq!(db.purge().await, 0);
+            assert_eq!(db.used().await, empty, "in the middle of step {i}");
+        }
+    }
+    assert!(n_torn >= 3, "{n_torn}");
+    for (i, files) in files.into_iter().enumerate() {
+        let db = Db::start(files, BUF).await;
+        assert_eq!(db.purge().await, 0);
         assert_eq!(db.used().await, empty, "after step {i}");
     }
 }

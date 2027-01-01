@@ -505,8 +505,8 @@ mod tests {
     }
 
     /// Batches that find something to purge leave the logs in the lists, and
-    /// each 64th one cuts them off. With a limit for the purge lag, each one
-    /// does. A batch that finds nothing leaves none.
+    /// each [`CUT_BATCHES`]th one cuts them off. With a limit for the purge
+    /// lag, each one does. A batch that finds nothing leaves none.
     #[rstest]
     #[tokio::test]
     async fn the_history_is_cut_from_time_to_time(
