@@ -49,7 +49,10 @@ use innodb::{
             BTR_EXTERN_LEN, BTR_EXTERN_OFFSET, BTR_EXTERN_PAGE_NO,
             FIL_PAGE_TYPE_BLOB,
         },
-        btr0btr::{btr_create, btr_page_get_next, btr_validate_index},
+        btr0btr::{
+            MERGES_FILL_PAGES, btr_create, btr_page_get_next,
+            btr_validate_index,
+        },
         btr0cur::{
             BtrCur, InsertResult, UpdateResult, btr_cur_optimistic_insert,
             btr_cur_optimistic_update, btr_cur_pessimistic_insert,
@@ -560,6 +563,7 @@ fn btr_matches_c_oracle() {
             }),
     );
 
+    MERGES_FILL_PAGES.set(true);
     let mut failures = vec![];
     let mut heights = vec![];
     for sc in scenarios() {
@@ -580,6 +584,13 @@ fn btr_matches_c_oracle() {
             );
             assert_eq!(leaf_rows(&mut c_io, &c_index), want, "{name}: C rows");
             let c_shape = shape(&mut c_io, &c_index);
+
+            // With our own rule for merges, the shape may differ.
+            MERGES_FILL_PAGES.set(false);
+            let (mut r_io, r_index) = build_rust_tree(sc);
+            MERGES_FILL_PAGES.set(true);
+            block(btr_validate_index(&mut r_io, &r_index)).unwrap();
+            assert_eq!(leaf_rows(&mut r_io, &r_index), want, "{name}");
 
             let (mut r_io, r_index) = build_rust_tree(sc);
             block(btr_validate_index(&mut r_io, &r_index)).unwrap_or_else(

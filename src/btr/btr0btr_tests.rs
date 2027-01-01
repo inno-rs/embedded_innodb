@@ -1249,8 +1249,8 @@ pub(crate) mod tests {
     }
 
     /// The rows of a page are merged if the sibling has just enough room for
-    /// them, and one byte more is too much. The page at the left end is merged to
-    /// the right.
+    /// them and keeps an eighth of a page free, and one byte more is too much.
+    /// The page at the left end is merged to the right.
     #[rstest]
     fn a_merge_needs_just_enough_room(
         #[values(false, true)] comp: bool,
@@ -1283,12 +1283,13 @@ pub(crate) mod tests {
         for &k in &keys[3..] {
             delete_only(io, &index, k);
         }
-        for k in keys_of(io, sibling).into_iter().skip(3).take(15) {
+        for k in keys_of(io, sibling).into_iter().skip(3).take(20) {
             delete_only(io, &index, k);
         }
         // Without the second row, the page gets the size that is wanted.
         let m = block(io.page(SPACE, sibling)).unwrap();
-        let room = page_get_max_insert_size_after_reorganize(m, 2);
+        let room = page_get_max_insert_size_after_reorganize(m, 2)
+            - crate::innodb::innodb0types::UNIV_PAGE_SIZE / 8;
         block(io.commit()).unwrap();
         let mut cur = BtrCur::for_index(&index);
         assert!(position(io, &index, keys[1], BTR_SEARCH_LEAF, &mut cur));

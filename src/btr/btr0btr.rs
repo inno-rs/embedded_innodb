@@ -2685,10 +2685,29 @@ fn btr_merge_sibling(
         .or((right_no != FILL_NULL).then_some((right, false)))
 }
 
-/// Whether `n_recs` records of `data_size` bytes fit on the page `merge` once
-/// it is reorganized.
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    /// Whether a merge on this thread may fill a page, as in 1.0.6. Then the
+    /// shapes of our trees can be compared with those of 1.0.6.
+    pub static MERGES_FILL_PAGES: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Whether `n_recs` records of `data_size` bytes can be merged into the page
+/// `merge` once it is reorganized.
+///
+/// On a leaf, an eighth of the page has to stay free. 1.0.6 fills it. Then the
+/// next insert splits the page, the next delete merges the halves again, and a
+/// queue, where rows come at one end and go at the other, goes on like that.
+/// (Less isn't enough: an insert into a clustered index may split a page when
+/// less than a sixteenth is free.) An empty page always fits.
 fn btr_merge_fits(merge: &[u8], n_recs: usize, data_size: usize) -> bool {
-    page_get_max_insert_size_after_reorganize(merge, n_recs) >= data_size
+    let needs_room = page_is_leaf(merge) && n_recs > 0;
+    #[cfg(any(test, feature = "test-hooks"))]
+    let needs_room = needs_room && !MERGES_FILL_PAGES.get();
+    let room = if needs_room { UNIV_PAGE_SIZE / 8 } else { 0 };
+    page_get_max_insert_size_after_reorganize(merge, n_recs)
+        >= data_size + room
 }
 
 /// Whether [`btr_compress`] would do nothing after the leaf `page` has lost a

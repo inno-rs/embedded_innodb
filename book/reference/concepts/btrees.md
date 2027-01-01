@@ -61,7 +61,9 @@ the exclusive latch of the whole index is taken as well, unless the page is spli
   instead, without keeping others out of the tree, unless
   [a setting](../architecture/srv.md#splitting-pages) says otherwise.
 - **Deletes** first only *delete-mark* the record; the space is reclaimed later
-  by purge. When pages become sparse they can be merged with a neighbour.
+  by purge. When a page becomes less than half full, it is merged with a neighbour if the two
+  fit on one page. Unlike in 1.0.6, an eighth of that page has to stay free, because
+  [a full page would be split again at once](../architecture/btr.md).
 
 ## Persistent cursors
 

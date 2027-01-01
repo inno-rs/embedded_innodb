@@ -38,7 +38,10 @@ use harness::formats::{TYPED, rerun_in};
 use innodb::fut::fut0fut::FilePages;
 use innodb::{
     btr::{
-        btr0btr::{btr_create_index, btr_page_get_next, btr_validate_index},
+        btr0btr::{
+            MERGES_FILL_PAGES, btr_create_index, btr_page_get_next,
+            btr_validate_index,
+        },
         btr0cur::{
             BtrCur, InsertResult, UpdateResult, btr_cur_optimistic_insert,
             btr_cur_optimistic_update, btr_cur_pessimistic_insert,
@@ -610,7 +613,9 @@ fn compressed_btr_matches_c_oracle() {
                     })
                 };
                 assert!(!c_index.is_null(), "index {id} not in the C cache");
+                MERGES_FILL_PAGES.set(true);
                 let (mut io, index) = build_rust_tree(sc, id);
+                MERGES_FILL_PAGES.set(false);
                 let (n, exact) = c_reads_our_pages(
                     &mut io,
                     &index,
@@ -643,6 +648,10 @@ fn compressed_btr_matches_c_oracle() {
             .unwrap_or_else(|e| panic!("{name}: our tree: {e}"));
         assert_eq!(leaf_rows(&mut r_io, &r_index), want, "{name}: our rows");
         let r_shape = shape(&mut r_io, &r_index);
+        // With our own rule for merges, the shape may differ.
+        let (mut io, index) = build_rust_tree(sc, r_index.id);
+        block(btr_validate_index(&mut io, &index)).unwrap();
+        assert_eq!(leaf_rows(&mut io, &index), want, "{name}");
         eprintln!(
             "{name}: C height {} leaves {}; ours height {} leaves {}; \
              {n} pages read by C, {exact} reproduced exactly",

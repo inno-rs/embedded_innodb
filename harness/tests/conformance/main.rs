@@ -89,6 +89,9 @@ macro_rules! single {
 /// Tests of a concurrent port: `c-oracle` and `innodb`, with a time limit.
 macro_rules! shared {
     ($run:path => $c:ident, $ours:ident) => {
+        shared!($run, $run => $c, $ours);
+    };
+    ($run:path, $run_ours:path => $c:ident, $ours:ident) => {
         #[cfg(feature = "c-oracle")]
         #[test]
         fn $c() {
@@ -100,7 +103,7 @@ macro_rules! shared {
         fn $ours() {
             if !rerun_in(FORMATS, stringify!($ours)) {
                 common::time_limited(stringify!($ours), || {
-                    $run(&harness::InnodbShared::new())
+                    $run_ours(&harness::InnodbShared::new())
                 });
             }
         }
@@ -139,7 +142,7 @@ shared!(ib_perf1::run_shared => ib_perf1_threads_on_c_oracle, ib_perf1_threads_o
 shared!(ib_deadlock::run => ib_deadlock_on_c_oracle, ib_deadlock_on_innodb);
 shared!(ib_mt_drv::run => ib_mt_drv_on_c_oracle, ib_mt_drv_on_innodb);
 shared!(ib_mt_stress::run => ib_mt_stress_on_c_oracle, ib_mt_stress_on_innodb);
-shared!(gap_after_split::run => gap_after_split_on_c_oracle, gap_after_split_on_innodb);
+shared!(gap_after_split::run, gap_after_split::run_on_innodb => gap_after_split_on_c_oracle, gap_after_split_on_innodb);
 
 #[test]
 fn ib_tablename_on_model() {

@@ -73,7 +73,7 @@ A delete that leaves a page less than half full is repeated with the exclusive i
 latch, to merge the page with its sibling. Mostly the sibling is too full for that. So
 `btr_cur_delete_on_leaf` looks for room first (`btr_merge_is_futile`), and if there is
 none, it deletes the record right there. 1.0.6 finds that out only under the exclusive
-latch. The rest of the rule is the same: `btr_merge_sibling` chooses the sibling and
+latch. `btr_merge_sibling` chooses the sibling and
 `btr_merge_fits` compares the sizes, and `btr_compress` calls both, too.
 This also holds for the tree of the insert buffer, from which a merge deletes each entry.
 
@@ -90,6 +90,55 @@ This also holds for the tree of the insert buffer, from which a merge deletes ea
   The next delete from the page looks again. It's the same in 1.0.6, where a delete from
   the sibling doesn't look at this page either, unless it is the one that the sibling
   would be merged into.
+
+Two leaves are only merged if an eighth of the page stays free. This is a deliberate difference
+from 1.0.6, where the merged page may be full. Then the next insert splits it, the next delete merges the halves again, and so on. The
+table `new_order` of TPC-C showed this. It is a queue for each district: new orders come at the
+end of a district's rows, and the oldest go at the start of the next district's, often on the
+same page. Each of these merges and splits changes the tree under the exclusive index latch, and
+the other clients wait for that latch.
+
+These are the medians of three runs of TPC-C with 8 threads, on 12 processors of a machine that
+others used too. Each run took 4 seconds after a second of warm-up, and the counts include both.
+They are for `new_order` only:
+
+| Rule | Splits | Splits after a merge | Merges | Waits for the shared index latch | Insert |
+|---|---|---|---|---|---|
+| a merged page may be full, as in 1.0.6 | 1,300 | 1,179 | 1,235 | 4,191 | 366 µs |
+| the same, but a merge is tried below 3/8 of a page, and not at each delete | 263 | 147 | 157 | 585 | 161 µs |
+| a sixteenth stays free | 223 | 109 | 142 | 428 | 140 µs |
+| **an eighth stays free** | 121 | 0 | 37 | 97 | 129 µs |
+| a quarter stays free | 120 | 0 | 34 | 91 | 128 µs |
+
+A sixteenth isn't enough, because an insert in the order of a clustered index leaves that much
+free for updates, and splits the page before.
+
+The price is space. When rows are deleted in random order, the merges begin later. This is the
+number of leaves that are left in a tree of 45 leaves with rows of 60 bytes, as the mean of four
+orders:
+
+| Rows deleted | Full leaves would be | 1.0.6 | An eighth stays free | A quarter |
+|---|---|---|---|---|
+| 50 % | 22.5 | 27.5 | 40.3 | 44.3 |
+| 70 % | 13.5 | 18.5 | 20.5 | 25.3 |
+| 80 % | 9 | 12.8 | 14.3 | 15.8 |
+| 90 % | 4.5 | 6.8 | 6.5 | 7.8 |
+
+A page whose last row goes always leaves the tree, however full its neighbours are, and so does
+the only page of a level.
+
+Fewer merges also change which inserts wait. When a split moves a locked row to a new page, the
+end of the page before inherits the row's lock, as in 1.0.6, and nobody can insert there. The
+start of the new page, before the row, isn't locked. Only when the two pages are merged again
+does the row inherit that lock, and then all of the gap before it is locked. In 1.0.6 such a
+merge can come when the rows before the locked one go again, for example in a rollback. If ours
+doesn't come, an insert just before the row goes on, where it waits in 1.0.6. No lock that a
+transaction has asked for is missing: a locking read locks its gap itself, and each row that
+comes into the gap inherits that lock. The test `gap_after_split` compares both.
+
+The prefix format and the truncated format have their own rule, below. There a merged page is at
+most three quarters full, so they don't have this problem: in the test
+`a_merged_page_is_not_split_at_once` no split hits a page that was merged just before.
 
 In a compressed tablespace (`ROW_FORMAT=COMPRESSED`) the same functions take
 the zip paths of 1.0.6: roots and pages are created with `page_create_zip`
@@ -112,7 +161,8 @@ index pages of trees built by 1.0.6 pass our validators, and our code builds
 trees of exactly the same shape (pages per level and records per page) for the
 same inserts followed by updates that change record sizes, in both row
 formats, in ascending, descending and random order, for trees of two and three
-levels.
+levels. For this, a test hook lets a merge fill a page, as in 1.0.6. With our own rule,
+the test only compares the rows, and validates the tree. `btr_oracle_zip` does the same.
 
 `src/btr/btr0pcur.rs` is the persistent cursor: open (by search or at either
 end), moves within a page and across pages in both directions with the 1.0.6
