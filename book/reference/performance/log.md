@@ -10,6 +10,36 @@ numbers can't be compared with these.
 
 ---
 
+## 2027-01-01 — What one insert costs, counted again (#828)
+
+**What was measured:** the instructions of one insert with this engine and with InnoDB 1.0.6, as in the
+[entry of 27 December](#2026-12-27--what-one-insert-costs), but with the engine of today, and with 1.0.6 built with its atomics
+([issue #828](https://github.com/inno-rs/inno-rs/issues/828), step 13).
+**Commit:** 71cd4b63.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files in memory (`/tmp`). Other programs used the machine as well, which doesn't change what is counted.
+**Build:** this engine with `--release` and with `--profile release-lto`, and 1.0.6 with gcc and `-O2`, with its hash index and its atomics.
+**Method:** `ib_perf1` with one thread, 20 000 rows and a pool of 1 GB. It inserts rows of two columns in ascending order of the key. `callgrind` counts what happens inside of `ib_cursor_insert_row`:
+40 000 inserts, of which one half belongs to the copy. One run of each program. This entry replaces the numbers of 1.0.6 in the older one.
+
+For one insert. The caches are simulated:
+
+| |`--release`|`release-lto`|1.0.6|
+|---|---:|---:|---:|
+| Instructions | 8 191 | 7 884 | 8 291 |
+| Locked instructions | 29 | 29 | 34 |
+| Misses in the first cache, code | 473 | 372 | 91 |
+| Misses in the first cache, data | 19 | 13 | 14 |
+
+- **This engine** needs 30 % of the 27 110 instructions of 27 December, and about as many as 1.0.6.
+- **1.0.6 computes statistics** of the table now and then during the inserts. That is 2 756 of its instructions, and this engine doesn't do it there. Without them, 1.0.6 has 5 535.
+- **The code is still spread wider:** it misses the first cache four to five times as often as that of 1.0.6.
+- **Nearly every insert** tries it without waiting, and that is enough. 277 of the 40 000 needed the ordinary way with `--release`.
+
+**Not measured:** the time. Keys in random order, for which neither the hash index of 1.0.6 nor the leaf that a cursor of this engine remembers would help as much. Work that other
+threads do for an insert, such as purge or writing the log.
+
+---
+
 ## 2027-01-01 — Huge pages for the frames, and the lock of the LRU list (#901)
 
 **What was measured:** two changes of the buffer pool ([issue #901](https://github.com/inno-rs/inno-rs/issues/901)). The [frames in huge pages](../concepts/buffer-pool.md#the-memory-of-the-frames)

@@ -12,7 +12,7 @@
 <main>
 <h1>What one insert costs</h1>
 <p class="lead"><a href="bench-original.html">The last page</a> compared this engine with InnoDB 1.0.6, and said that the time is spread over many small steps. A program inserts a tiny row, two numbers and nothing else. Where does all the work come from?</p>
-<p><strong>The answer:</strong> from everywhere, because no single part is to blame for the 33,541 instructions that an insert took here, against 9,881 in the original, and leaving out needless work has brought them down to 27,110.</p>
+<p><strong>The answer:</strong> from everywhere, because no single part is to blame for the 33,541 instructions that an insert took here, against 9,881 in the original, and leaving out needless work brought them down to 27,110. That was in December 2026. <a href="#today">Today it is 8,191</a>, about as many as in the original.</p>
 <p class="chartsource" data-measured="insert"></p>
 
 <p><strong>A correction.</strong> The original was built without its atomic instructions for these numbers, which was our mistake. So its times are too long, and its other numbers don't belong to the engine as it should be. The comparison of the versions of our own engine isn't affected. <a href="performance/log.html#2026-12-28--106-was-measured-without-its-atomics-901">The results log</a> says more. How long an insert takes in both engines today, with the right build, is in <a href="bench-now.html">Where does the engine stand now?</a></p>
@@ -71,6 +71,19 @@ Box::pin(duplicate_error_in_clust(io, rt, index, &amp;cur, entry)).await?;</code
 <p>The cache is a simulated one, but it shows the difference well. The insert of 1.0.6 nearly fits into the nearest cache. Ours runs through so much code that a part of it is always missing, and the processor has to wait for it. Taking and returning a latch needs an instruction that keeps the other processors away, and such a one is slow, even if nobody else is there.</p>
 <p><strong>This last part is a guess.</strong> The counts are measured. That they explain the time is not. To prove it, one would have to ask the processor itself what it waits for, and our machine didn't let us.</p>
 
+<h2 id="today">The same insert today</h2>
+<p>On 1 January 2027 we counted again, with <a href="https://github.com/inno-rs/inno-rs/commit/71cd4b63">version 71cd4b63</a> and the right build of the original:</p>
+<div class="table"><table>
+<thead><tr><th>For one insert</th><th>27 December</th><th>Today</th><th>1.0.6</th></tr></thead>
+<tbody>
+<tr><th>Instructions</th><td>27,110</td><td>8,191</td><td>8,291</td></tr>
+<tr><th>Instructions that lock the bus or a cache line</th><td>154</td><td>29</td><td>34</td></tr>
+<tr><th>Code that isn't in the nearest cache (L1)</th><td>1,639 times</td><td>473 times</td><td>91 times</td></tr>
+<tr><th>Data that isn't in the nearest cache (L1)</th><td>420 times</td><td>19 times</td><td>14 times</td></tr>
+</tbody></table></div>
+<p>More than two thirds of the work is gone. Most inserts now <a href="in-memory.html#today">try it without waiting first</a>, and in this test that was enough for 99 of 100. A cursor also remembers the leaf of its last insert, so rows in ascending order hardly need a search any more.</p>
+<p>The two aren't quite equal yet. A third of the instructions of the original are for statistics that it computes now and then while rows are inserted, and this engine doesn't do that there. Without them, the original has 5,535. And our code is still spread over more places, so it is missing in the nearest cache five times as often. We haven't measured the time together with these counts. <a href="bench-now.html">Where does the engine stand now?</a> has times from the day before, and there the original was still faster with one thread.</p>
+
 <h2 id="measured">How it was measured</h2>
 <p>The program is <code>ib_perf1</code> again, with one thread and rows of two numbers. The instructions were counted with <code>callgrind</code> over 40,000 inserts, and the times are from 12 rounds in which the versions took turns. Other programs used the machine as well. “Before” is version 27b6d0c8, and “now” is the one that is linked above, with all six changes.</p>
 
@@ -84,7 +97,7 @@ Box::pin(duplicate_error_in_clust(io, rt, index, &amp;cur, entry)).await?;</code
 
 <p>So much for the ordinary work. The last question is about a day that you hope never comes: <a href="bench-recovery.html">what does a safer start cost?</a></p>
 
-<p class="more">The numbers, with everything that belongs to them, are in <a href="performance/log.html#2026-12-27--what-one-insert-costs">this entry of the results log</a>. The insert begins in <code>src/row/row0ins.rs</code>, and the search is in <code>src/btr/btr0cur.rs</code>.</p>
+<p class="more">The numbers from December, with everything that belongs to them, are in <a href="performance/log.html#2026-12-27--what-one-insert-costs">this entry of the results log</a>, and those of today in <a href="performance/log.html#2027-01-01--what-one-insert-costs-counted-again-828">a newer one</a>. The insert begins in <code>src/row/row0ins.rs</code>, and the search is in <code>src/btr/btr0cur.rs</code>.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>
