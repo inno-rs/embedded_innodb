@@ -102,12 +102,16 @@ The buffer pools are `hash`, `vmcache` and `array`, the page formats `plain` and
 is its default. `power_failures_with_random_ddl` uses both, each with every other seed.
 `power_failures_while_the_pool_is_resized` always uses `vmcache`.
 
-A failure prints the seed, the check that failed and the log of the engine. A
-run that has not ended after five minutes counts as failed. The same seed fails
-in the same way until the engine or the test does its I/O differently. After
+A failure prints the seed, the check that failed and the log of the engine. The same
+seed fails in the same way until the engine or the test does its I/O differently. After
 such a change, search for a new seed with `TURMOIL_SEEDS`. The `finds_*` tests
 leave out an fsync on purpose. They search on from their seed if it no longer
 notices that; give them the new one, so that they stay fast.
+
+A run also fails if it doesn't come to an end: after ten minutes of processor time
+(a busy loop), after five minutes in which nothing has run (a deadlock), or after an hour.
+A busy machine makes a run slower, but not a failure, and time in which the process is
+paused doesn't count.
 
 **Events.** The engine reports what it has done with `probe!` (`src/ut/ut0probe.rs`),
 and the simulated disk reports its writes, syncs and power failures. After each life of

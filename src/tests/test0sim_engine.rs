@@ -1403,6 +1403,10 @@ mod tests {
 
     /// The seed of a run, for [`child`].
     const RUN_ENV: &str = "TURMOIL_RUN";
+    /// The run hangs on purpose: `busy`, `still` or `sleeps`.
+    const HANG_ENV: &str = "TURMOIL_HANG";
+    /// How many times shorter the limits of a run that hangs are.
+    const FASTER_ENV: &str = "TURMOIL_HANG_FASTER";
 
     fn env(name: &str) -> Option<u64> {
         let v = std::env::var(name).ok()?;
@@ -1476,6 +1480,81 @@ mod tests {
         }
     }
 
+    /// The processor time of this process, or only of this thread.
+    fn processor_time(clock: libc::clockid_t) -> Duration {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `t` is a valid place for the result.
+        assert_eq!(unsafe { libc::clock_gettime(clock, &mut t) }, 0);
+        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    }
+
+    /// Returns only if the run doesn't come to an end, and then says why. All
+    /// limits are `faster` times shorter.
+    ///
+    /// A slow run on a busy machine is no failure, and neither is one that was
+    /// paused. So this looks at the processor time that the other threads have
+    /// used, and counts its own naps instead of reading a clock.
+    fn wait_for_a_hang(faster: u32) -> &'static str {
+        const NAP: Duration = Duration::from_secs(1);
+        /// A healthy run takes up to two minutes.
+        const BUSY: Duration = Duration::from_secs(600);
+        /// So many naps with less than `NOTHING` are a standstill.
+        const STILL: u32 = 300;
+        const NOTHING: Duration = Duration::from_millis(100);
+        /// For a loop that sleeps most of the time.
+        const ALL: u32 = 3600;
+        let (mut since, mut then) = (0, Duration::ZERO);
+        for nap in 1..=ALL {
+            std::thread::sleep(NAP / faster);
+            let used = processor_time(libc::CLOCK_PROCESS_CPUTIME_ID)
+                .saturating_sub(processor_time(libc::CLOCK_THREAD_CPUTIME_ID));
+            if used > BUSY / faster {
+                return "no end after 600 s of processor time: a busy loop?";
+            }
+            if used > then + NOTHING / faster {
+                (since, then) = (nap, used);
+            } else if nap - since >= STILL {
+                return "nothing has run for 300 s: a deadlock?";
+            }
+        }
+        "no end after an hour: a loop that sleeps?"
+    }
+
+    /// Hangs as [`HANG_ENV`] says.
+    fn hang(kind: &str) {
+        match kind {
+            "busy" => loop {
+                std::hint::spin_loop();
+            },
+            "still" => loop {
+                std::thread::park();
+            },
+            "sleeps" => loop {
+                std::thread::sleep(Duration::from_millis(1));
+            },
+            _ => panic!("{HANG_ENV}={kind}"),
+        }
+    }
+
+    /// Each way to hang is found, and for the right reason.
+    #[test]
+    fn a_run_that_does_not_end_is_found() {
+        std::thread::scope(|s| {
+            for (kind, why) in [
+                ("busy", "processor time"),
+                ("still", "nothing has run"),
+                ("sleeps", "an hour"),
+            ] {
+                s.spawn(move || {
+                    let mut c = command(1, Options::default());
+                    c.env(HANG_ENV, kind).env(FASTER_ENV, "200");
+                    let out = result(c).unwrap_err();
+                    assert!(reason(&out).contains(why), "{kind}: {out}");
+                });
+            }
+        });
+    }
+
     /// The process of one run; does nothing in a normal test run.
     #[test]
     fn child() {
@@ -1491,13 +1570,18 @@ mod tests {
         }));
         // Time does not pass in a simulation while a task runs in circles.
         std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(300));
-            println!("\nFAILED no end after 300 s: a busy loop?");
+            let why = wait_for_a_hang(env(FASTER_ENV).unwrap_or(1) as u32);
+            println!("\nFAILED {why}");
             std::process::exit(101);
         });
         let run = std::thread::Builder::new()
             .stack_size(64 << 20)
-            .spawn(move || simulate(seed, opts))
+            .spawn(move || {
+                if let Ok(kind) = std::env::var(HANG_ENV) {
+                    hang(&kind);
+                }
+                simulate(seed, opts)
+            })
             .unwrap();
         println!("\nPASSED {}", run.join().unwrap());
     }
@@ -1515,11 +1599,7 @@ mod tests {
         opts: Options,
         pool: Option<&str>,
     ) -> Result<String, String> {
-        let mut c = Command::new(std::env::current_exe().unwrap());
-        c.args(["--exact", "tests::test0sim_engine::tests::child"]);
-        c.args(["--nocapture", "--test-threads=1"]);
-        c.env(RUN_ENV, seed.to_string());
-        c.env("TURMOIL_OPTS", opts_to_env(opts));
+        let mut c = command(seed, opts);
         if let Some(pool) = pool {
             c.env("INNODB_POOL_IMPL", pool);
         }
@@ -1532,6 +1612,19 @@ mod tests {
                 c.env("INNODB_PAGE_SPLIT", split);
             }
         }
+        result(c)
+    }
+
+    fn command(seed: u64, opts: Options) -> Command {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "tests::test0sim_engine::tests::child"]);
+        c.args(["--nocapture", "--test-threads=1"]);
+        c.env(RUN_ENV, seed.to_string());
+        c.env("TURMOIL_OPTS", opts_to_env(opts));
+        c
+    }
+
+    fn result(mut c: Command) -> Result<String, String> {
         let out = c.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         match text.lines().find_map(|l| l.strip_prefix("PASSED ")) {
