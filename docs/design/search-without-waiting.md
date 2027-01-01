@@ -107,8 +107,8 @@ leaves. This workload has become faster all the same, so it stays at one try for
 **The latch of the index** is taken shared, as in the ordinary way, and kept until the short way
 is finished. It is Tokio's `RwLock`, whose `try_read` fails as soon as a writer waits.
 
-**Fairness.** The word of a page has a bit that says that a writer waits, and `try_lock_s` fails while it
-is set. So the short way can't overtake a writer, on any page.
+**Fairness.** The word of a page has a bit that says that a writer waits and may not be passed any more, and
+`try_lock_s` fails while it is set. The short way keeps to that like any other reader.
 
 **Order of latches.** The short way keeps the shared latches of all its pages until it is finished.
 These are as many as the tree has levels, plus one for each step to the right after a split. A

@@ -78,7 +78,7 @@
 <p>If some rows are much more popular than others, many threads want the same page. Whoever has its <a href="latches.html">latch</a> needs it for a few microseconds, and that is a wait for which trying is right. So a thread now tries for up to 20 microseconds there, too.</p>
 <p>But a page latch differs from the mutex in one way. A thread often has other latches already when it wants the next one, and while it tries, it keeps those. If it has an exclusive latch, nobody else can use that page meanwhile, and everybody who waits for it waits longer. So <strong>a thread only tries if it has no exclusive latch</strong>. Otherwise it lets go of everything and sleeps, as before.</p>
 <p>A shared latch is no reason to stop. A search has one on nearly every step: it keeps the page above until it has the page below. Others can still read that page, and only somebody who wants to change it has to wait. That is rare, because the pages above change only when a page is split or merged.</p>
-<p>A thread that tries keeps to the order, too. If a writer already sleeps for the page, a new reader doesn't slip in before it.</p>
+<p>A thread that tries keeps to the order, too. At first, no new reader slipped in before a writer that already slept for the page. What came of that is the <a href="#asleep">next part</a>.</p>
 <p>Half reads and half updates, with popular rows. Operations per second:</p>
 <div class="table"><table>
 <thead><tr><th>Threads</th><th>sleeps at once</th><th>tries first</th></tr></thead>
@@ -91,11 +91,32 @@
 <p>If all rows are equally popular, nothing changes beyond the spread of the rounds, because then the threads seldom want the same page. And it isn't free: with 32 threads, each operation takes 50 microseconds of processor time instead of 42. We counted how the tries end. With 8 threads, most of them get the latch. With 32 threads, most of those that already have a shared latch try in vain, and sleep after all.</p>
 <p>These are the medians of five rounds on 31 December 2026, with the log not written at each commit.</p>
 
+<h2 id="asleep">Nobody may hold a place while asleep</h2>
+<p>Many can read a page at once, but a change needs it alone. If new readers came all the time, a writer would never get its turn. So the rule was simple: as soon as a writer waits, no new reader may enter.</p>
+<p>That is fair, and with many threads it was expensive. Follow one writer. It tries, gives up after 20 microseconds and goes to sleep. The page becomes free, and the writer is woken. But until it runs, the page belongs to nobody, and still no reader may enter. They try in vain, go to sleep too, and have to be woken later. So <strong>each sleeper makes more sleepers</strong>. We counted the time for the busiest page, with 32 threads: for 48% of it, readers were kept out by a writer that didn't have the page.</p>
+<p>Now a writer that has just gone to sleep keeps nobody out. Whoever is awake may use the page. But it must not be forgotten, so there are two limits:</p>
+<ul>
+<li>If it is woken and somebody was faster, new readers have to wait from then on. It also stays awake for up to 20 microseconds, because its turn is near.</li>
+<li>If it has waited for half a millisecond, the next one who leaves the page closes the door for new readers.</li>
+</ul>
+<p>With that, the 48% became 6%, and of 1,000 operations, 29 had to sleep for reading that page, where it had been 145. Half reads and half updates again, with popular rows:</p>
+<div class="table"><table>
+<thead><tr><th>Threads</th><th>keeps readers out at once</th><th>only after a while</th></tr></thead>
+<tbody>
+<tr><th>8</th><td>302,195</td><td>299,910</td></tr>
+<tr><th>16</th><td>201,808</td><td>206,980</td></tr>
+<tr><th>32</th><td>150,079</td><td>161,220</td></tr>
+</tbody>
+</table></div>
+<p>With 8 threads there is no difference beyond the spread of the rounds, and with 16 hardly any. With 32 it is 7%. That is less than one could expect from the 48%. The page is used for more of the time now, but only one writer at a time can have it, and with more threads each of them keeps it longer. These are medians of five or six rounds on 31 December 2026, with the log not written at each commit.</p>
+<p>The <a href="latches.html">latch of a whole tree</a> has kept the old rule. Nearly every operation has it shared, so it is hardly ever free, and a writer would always wait for the whole half millisecond.</p>
+
 <h2>What we take from it</h2>
 <ul>
 <li><strong>Look at the time for which something is held</strong>, and not at how often it is wanted. A microsecond is worth a spin, and a read from the disk never is.</li>
 <li><strong>Always give the spin a limit.</strong> The one that you are waiting for may not be running.</li>
 <li><strong>Don't wake more threads than can get what they want.</strong> A sleeper that finds nothing costs more than one that sleeps on.</li>
+<li><strong>Don't reserve anything for a sleeper.</strong> It can't use it until it is awake, and nobody else may.</li>
 <li><strong>Count the sleeps.</strong> The speed only told us that something was wrong with 32 threads. The count told us where.</li>
 </ul>
 

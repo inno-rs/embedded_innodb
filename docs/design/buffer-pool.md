@@ -40,7 +40,7 @@ frame address, where frames live, the replacement policy, and how memory goes ba
 | D15 | **User decision.** `Page<B>` is a typed view over bytes, in smoltcp-packet style. Reads are in `impl<B: AsRef<[u8]>>` and writes in `impl<B: AsMut<[u8]>>`. `PageReadGuard: AsRef` only and `PageWriteGuard: AsRef + AsMut`, so writing under S is a compile error. It replaces the unsound `Page { ptr }`. The page, rem, fut and fsp layers have zero `unsafe`. | 2.4 |
 | D16 | Normal modifications go through the mtr. `mtr.page_mut(slot)` returns a `MtrPage` whose setters write *and* log. Raw setters are `pub(crate)`, for page create/init and redo apply only. Compound operations use `MtrPage::logged(rec, \|raw\| …)`. | 2.5 |
 | D17 | The **first implementation PR is `Page<B>` plus caller migration**, done against the *current* pool through a temporary `&mut [u8]` bridge. The new pool comes after it. | 8 |
-| D18 | **Writer-priority page latches**, as in InnoDB `rw_lock_t`: a waiting X blocks new S. Only a reader that has just waited for the page may pass it, once ([rule 8](synchronous-core.md#rules)). A task never re-acquires S on a page its mtr already holds. | 3.1, 3.2 |
+| D18 | **Writer-priority page latches**, as in InnoDB `rw_lock_t`: a waiting X blocks new S, but not while it sleeps for the first time (3.2, "Fairness"). Then only a reader that has just waited for the page may pass it, once ([rule 8](synchronous-core.md#rules)). A task never re-acquires S on a page its mtr already holds. | 3.1, 3.2 |
 | D19 | The flusher **drops the S latch right after the staging copy**. Re-dirtying during the write is detected through `newest_modification`; at most one write per page is in flight. The format is unaffected. | 3.5 |
 
 ---
@@ -392,7 +392,7 @@ L = 0xFFFC          MARKED    (unlocked, clock eviction candidate)
 L = 0xFFFD          EXCLUSIVE
 L = 0xFFFE..0xFFFF  reserved (debug poison)
 W                   WAITERS: parking lot may hold waiters for this word
-XW                  X_WAITING: an X waiter is parked; new S acquisitions must wait (D18)
+XW                  X_WAITING: a parked X waiter may not be passed any more; new S must wait (D18)
 ```
 
 Changes from [VMC] section 3.3 ("64-bit state entry": 8-bit state, 56-bit version):
@@ -445,14 +445,28 @@ struct Waiter { key: usize, mode: WaitMode, waker: Waker, id: u64, notified: boo
 - **Release:** do the state CAS first. If the old word had `W`, lock the bucket. Wake all S waiters
   for the key, or the first X waiter if it heads the queue. If no waiters for the key remain, clear
   `W` with a CAS while still holding the bucket lock, so no wakeup is lost. Woken tasks re-run the
-  CAS. An X waiter blocks new S through `XW`, so X acquirers cannot starve.
+  CAS. An X waiter blocks new S through `XW`, at the latest after a while, so readers cannot starve it.
 - **Cancellation:** `Drop for LatchFuture` removes its waiter. If it had already been `notified` but
   never acquired, it passes the notification on to the next waiter, so the wakeup is not lost.
   `loom` checks this (7.2).
 - **Runtime coupling:** only `core::task::Waker`. The same lot serves Tokio, Monoio and the C ABI's
   `block_on`.
-- **Fairness: writer priority (D18, resolved Q3)**, as in InnoDB's `rw_lock_t`. An X waiter sets
-  `XW` together with `W`. While `XW` is set, new S acquisitions park, and `try_get`/flusher try-S
+- **Fairness: writer priority (D18, resolved Q3)**, as in InnoDB's `rw_lock_t`, but not from the
+  first moment. At first an X waiter set `XW` together with `W`. Then it slept, and when the page
+  was free, nobody could read it until that waiter had been woken and ran. The readers tried in
+  vain meanwhile and went to sleep as well, so there were more and more sleepers: with 32 threads
+  and popular rows, readers were kept out of the busiest leaf for 48 % of the time by a writer that
+  didn't have it. Now an X waiter sets only `W` at first, and new readers may pass it. It sets `XW`
+  - when it was woken in vain, because somebody was faster (then it also tries for up to 20 µs
+    before it sleeps again), or
+  - at the first release after it has waited for 0.5 ms (`PASSED_FOR`).
+
+  So readers pass it for a limited time only. Other writers can always be faster, with both rules.
+  The latches of the index trees use the same lot, but with `XW` from the start
+  (`ParkingLot::writers_first`): every operation has such a latch shared, so a writer would always
+  have to wait for the whole 0.5 ms.
+
+  While `XW` is set, new S acquisitions park, and `try_get`/flusher try-S
   fail. Release wakes the head X waiter first, and the last X waiter to leave clears `XW` under the
   bucket lock. Existing S holders drain, so the X waiter proceeds. **Recursive S is forbidden.** A
   task that holds S on a page and asks for S on it again would park behind the X waiter, which

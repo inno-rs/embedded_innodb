@@ -24,7 +24,8 @@ It also has parts that aren't built, such as optimistic reads. What came before 
 - **A 64-bit state word per page.** It packs a 16-bit lock field (EVICTED,
   UNLOCKED, SHARED(n), MARKED, EXCLUSIVE), waiter bits (`W`, plus `XW` for writer priority) and a 46-bit version.
   The word is the latch and the residency state. The version is there for optimistic
-  reads, which aren't built yet. Latches give writers priority, as in InnoDB.
+  reads, which aren't built yet. Latches give writers priority, as in InnoDB, but readers
+  may pass a writer that has just gone to sleep.
 - **An async parking lot.** Waiting tasks park on a `Waker` keyed by the word's
   address. The latch has no thread affinity, so guards are `Send` and can be
   held across `.await` on Tokio's multi-thread runtime.

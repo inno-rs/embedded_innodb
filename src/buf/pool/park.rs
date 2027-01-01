@@ -5,12 +5,17 @@
 //! serializes every change of the word's `W`/`XW` bits, so the invariant
 //!
 //! > under the bucket lock, `W` is set iff the bucket holds a waiter entry
-//! > for the word, and `XW` is set iff one of those entries is exclusive
+//! > for the word, and `XW` is set iff one of those entries `blocks`
 //!
 //! holds whenever the lock is free. A waiter entry stays queued from the
 //! first `Pending` until its future acquires, observes `EVICTED`, or is
-//! dropped, so a woken-but-not-yet-running X waiter keeps `XW` set and new
-//! S acquirers cannot overtake it.
+//! dropped.
+//!
+//! An X waiter doesn't keep new readers out at first: it sleeps, and if it has
+//! to be woken, the page would be free meanwhile and nobody could read it. Those
+//! who try in vain then sleep as well, and so there are more and more sleepers.
+//! It keeps them out as soon as it was woken in vain, or if it has waited for
+//! [`PASSED_FOR`] and a reader leaves. So readers can't starve it.
 //!
 //! Wake policy ([`ParkingLot::unpark`]): if the oldest entry is X, notify
 //! it; otherwise notify every S entry up to the first X entry. A notified
@@ -26,6 +31,7 @@ use std::{
     future::Future,
     pin::Pin,
     task::{Context, Poll, Waker},
+    time::{Duration, Instant},
 };
 
 #[cfg(all(test, innodb_shuttle))]
@@ -39,12 +45,56 @@ use super::{
 use crate::tests::test0shuttle::bug_is_planted;
 use crate::{buf::pool::api::LatchMode, innodb::innodb0types::PageId};
 
+/// How long new readers may pass a writer that sleeps.
+#[cfg(not(any(innodb_shuttle, bufpool_loom)))]
+const PASSED_FOR: Duration = Duration::from_micros(500);
+
+/// When a waiter came.
+#[cfg(not(any(innodb_shuttle, bufpool_loom)))]
+#[derive(Debug)]
+struct Since(Instant);
+
+#[cfg(not(any(innodb_shuttle, bufpool_loom)))]
+impl Since {
+    fn now() -> Self {
+        Self(Instant::now())
+    }
+
+    fn is_long_ago(&mut self) -> bool {
+        self.0.elapsed() >= PASSED_FOR
+    }
+}
+
+/// Shuttle and loom have no clock. There it is long ago when somebody has
+/// asked for the third time.
+#[cfg(any(innodb_shuttle, bufpool_loom))]
+#[derive(Debug)]
+struct Since(u32);
+
+#[cfg(any(innodb_shuttle, bufpool_loom))]
+impl Since {
+    fn now() -> Self {
+        Self(0)
+    }
+
+    fn is_long_ago(&mut self) -> bool {
+        self.0 += 1;
+        self.0 > 2
+    }
+}
+
+/// How long a waiter that was woken in vain stays awake.
+const SPIN_LIMIT: Duration = Duration::from_micros(20);
+
 /// A waiter entry.
 #[derive(Debug)]
 struct Waiter {
     key: usize,
     id: u64,
     x: bool,
+    /// An exclusive entry that new readers may not pass any more.
+    blocks: bool,
+    since: Since,
     notified: bool,
     waker: Waker,
 }
@@ -63,14 +113,27 @@ impl Bucket {
             let first = self.waiters.first();
             return (
                 first.is_some_and(|w| w.key == key),
-                first.is_some_and(|w| w.key == key && w.x),
+                first.is_some_and(|w| w.key == key && w.blocks),
             );
         }
         for w in self.waiters.iter().filter(|w| w.key == key) {
             any = true;
-            x |= w.x;
+            x |= w.blocks;
         }
         (any, x)
+    }
+
+    /// Lets no new reader pass the first writer if that one has waited for long.
+    /// Returns whether it does.
+    fn stop_readers(&mut self, key: usize) -> bool {
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::NEVER_STOPS_READERS) {
+            return false;
+        }
+        let mut it = self.waiters.iter_mut().filter(|w| w.key == key && w.x);
+        let Some(w) = it.next() else { return false };
+        w.blocks |= w.since.is_long_ago();
+        w.blocks
     }
 
     fn position(&self, id: u64) -> Option<usize> {
@@ -115,6 +178,8 @@ pub struct Evicted;
 pub struct ParkingLot {
     buckets: Box<[CachePadded<Mutex<Bucket>>]>,
     next_id: AtomicU64,
+    /// An X waiter keeps new readers out from the start.
+    writers_first: bool,
 }
 
 impl ParkingLot {
@@ -126,7 +191,15 @@ impl ParkingLot {
                 .map(|_| CachePadded(Mutex::new(Bucket::default())))
                 .collect(),
             next_id: AtomicU64::new(1),
+            writers_first: false,
         }
+    }
+
+    /// A lot for latches that are seldom wanted exclusively, and that many
+    /// readers have at any time: no new reader may pass a writer, or it would
+    /// always have to wait for [`PASSED_FOR`].
+    pub(crate) fn writers_first(n: usize) -> Self {
+        Self { writers_first: true, ..Self::new(n) }
     }
 
     /// A lot sized for this machine: 4 buckets per CPU.
@@ -178,6 +251,18 @@ impl ParkingLot {
         if !old.waiters() {
             return;
         }
+        let others_read = match old.state() {
+            LockState::Shared(n) => {
+                #[cfg(all(test, innodb_shuttle))]
+                let n = n + bug_is_planted(shuttle_tests::LAST_ONE_IS_SILENT)
+                    as u32;
+                (2..MAX_SHARED).contains(&n)
+            }
+            _ => false,
+        };
+        if others_read && !old.x_waiting() {
+            return self.stop_readers(word);
+        }
         #[cfg(all(test, innodb_shuttle))]
         if bug_is_planted(shuttle_tests::SILENT_RELEASE) && !mode.is_x() {
             return;
@@ -210,6 +295,18 @@ impl ParkingLot {
         self.wake(word, true);
     }
 
+    /// Readers follow each other without a gap. If a writer has waited for long,
+    /// new ones have to wait for it from now on.
+    #[cold]
+    fn stop_readers(&self, word: &PageWord) {
+        let key = word as *const PageWord as usize;
+        let _o = OrderToken::new(LockLevel::Bucket);
+        let mut b = self.bucket(key).lock();
+        if b.stop_readers(key) {
+            word.set_waiter_bits(true, true);
+        }
+    }
+
     fn wake(&self, word: &PageWord, all: bool) {
         let key = word as *const PageWord as usize;
         let mut wakers = Vec::new();
@@ -217,6 +314,7 @@ impl ParkingLot {
             let _o = OrderToken::new(LockLevel::Bucket);
             let mut b = self.bucket(key).lock();
             b.notify(key, all, &mut wakers);
+            b.stop_readers(key);
             let (any, x) = b.has_key(key);
             word.set_waiter_bits(any, x);
         }
@@ -290,6 +388,36 @@ impl Future for LatchFuture<'_> {
         cx: &mut Context<'_>,
     ) -> Poll<Self::Output> {
         let this = &mut *self;
+        let was_queued = matches!(this.state, State::Queued(_));
+        let mut r = this.poll_once(cx);
+        // Shuttle and loom run nobody else meanwhile.
+        let may_spin = !cfg!(any(innodb_shuttle, bufpool_loom));
+        if may_spin && was_queued && r.is_pending() {
+            // It was woken, but somebody was faster.
+            let end = Instant::now() + SPIN_LIMIT;
+            let mode = match this.x {
+                true => LatchMode::Exclusive,
+                false => LatchMode::Shared,
+            };
+            while r.is_pending() && Instant::now() < end {
+                for _ in 0..20 {
+                    std::hint::spin_loop();
+                }
+                if this.word.looks_free(mode, false) {
+                    r = this.poll_once(cx);
+                }
+            }
+        }
+        r
+    }
+}
+
+impl LatchFuture<'_> {
+    fn poll_once(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Evicted>> {
+        let this = self;
         match this.state {
             State::Done => panic!("LatchFuture polled after completion"),
             State::Init => match this.try_acquire(false) {
@@ -318,6 +446,7 @@ impl Future for LatchFuture<'_> {
             };
             let granted = pos.is_some_and(|i| b.waiters[i].notified);
             let mut cur = this.word.load();
+            let mut blocks = false;
             let result = loop {
                 if cur.lock_field() == L_EVICTED {
                     break Some(Err(Evicted));
@@ -335,7 +464,17 @@ impl Future for LatchFuture<'_> {
                 if this.page_is_gone() {
                     break Some(Err(Evicted));
                 }
-                match this.word.set_waiting(cur, this.x) {
+                // Who was woken in vain keeps new readers out from now on.
+                let in_vain = granted && this.x;
+                #[cfg(all(test, innodb_shuttle))]
+                let in_vain = in_vain
+                    && !bug_is_planted(shuttle_tests::NEVER_STOPS_READERS);
+                let at_once = this.x && this.lot.writers_first;
+                blocks = pos.map_or(at_once, |i| {
+                    b.waiters[i].blocks |= in_vain;
+                    b.waiters[i].blocks
+                });
+                match this.word.set_waiting(cur, blocks) {
                     Ok(()) => break None,
                     Err(now) => cur = now,
                 }
@@ -373,6 +512,8 @@ impl Future for LatchFuture<'_> {
                                 key,
                                 id,
                                 x: this.x,
+                                blocks,
+                                since: Since::now(),
                                 notified: false,
                                 waker: cx.waker().clone(),
                             });
