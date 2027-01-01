@@ -51,6 +51,7 @@ pub(super) struct Setup {
     pub(super) way: ReadAhead,
     pub(super) pool: PoolImpl,
     pub(super) format: PageFormat,
+    pub(super) keys: KeyFormat,
     pub(super) frames: u64,
     pub(super) scan_pages: ScanMode,
 }
@@ -63,6 +64,7 @@ impl Setup {
             way,
             pool,
             format,
+            keys: KeyFormat::Normalized,
             frames: 320,
             scan_pages: ScanMode::default(),
         }
@@ -77,7 +79,7 @@ impl Setup {
         s.cfg.scan_pages = self.scan_pages;
         s.cfg.pool_impl = self.pool;
         s.cfg.page_format = self.format;
-        s.cfg.key_format = KeyFormat::Normalized;
+        s.cfg.key_format = self.keys;
         let srv = Srv::startup_with_backend(s, io.backend()).await.unwrap();
         c.mark_started();
         let config = parking_lot::Mutex::new(c).into();

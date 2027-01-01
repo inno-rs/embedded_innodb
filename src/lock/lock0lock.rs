@@ -2802,6 +2802,10 @@ impl LockSys {
         if bug_is_planted(row_tests::SPLIT_OPENS_GAP) {
             return;
         }
+        #[cfg(test)]
+        if is_planted(Plant::SplitOpensGap) {
+            return;
+        }
         // The left supremum inherits from the first record of the right.
         st.rec_inherit_to_gap(
             left,
@@ -2819,6 +2823,10 @@ impl LockSys {
         right_min_heap_no: usize,
     ) {
         let mut st = self.shared.state.lock();
+        #[cfg(test)]
+        if is_planted(Plant::SplitOpensGap) {
+            return;
+        }
         st.rec_inherit_to_gap(
             left,
             right.page_id,
@@ -2837,6 +2845,10 @@ impl LockSys {
         left: PageRef,
     ) {
         let mut st = self.shared.state.lock();
+        #[cfg(test)]
+        if is_planted(Plant::MergeRightOpensGap) {
+            st.rec_reset_and_release_wait(left.page_id, PAGE_HEAP_NO_SUPREMUM);
+        }
         st.rec_inherit_to_gap(
             right,
             left.page_id,
@@ -2862,6 +2874,13 @@ impl LockSys {
             debug_assert!(next != PAGE_HEAP_NO_SUPREMUM);
             #[cfg(all(test, innodb_shuttle))]
             if bug_is_planted(row_tests::MERGE_OPENS_GAP) {
+                st.rec_reset_and_release_wait(
+                    left.page_id,
+                    PAGE_HEAP_NO_SUPREMUM,
+                );
+            }
+            #[cfg(test)]
+            if is_planted(Plant::MergeLeftOpensGap) {
                 st.rec_reset_and_release_wait(
                     left.page_id,
                     PAGE_HEAP_NO_SUPREMUM,
@@ -2954,6 +2973,12 @@ impl LockSys {
         let mut st = self.shared.state.lock();
         if st.page_locks(page.page_id).is_empty() {
             return;
+        }
+        #[cfg(test)]
+        if is_planted(Plant::DiscardOpensGap) {
+            for &heap_no in heap_nos {
+                st.rec_reset_and_release_wait(page.page_id, heap_no);
+            }
         }
         debug_assert_eq!(heap_nos.first(), Some(&PAGE_HEAP_NO_INFIMUM));
         debug_assert_eq!(heap_nos.last(), Some(&PAGE_HEAP_NO_SUPREMUM));

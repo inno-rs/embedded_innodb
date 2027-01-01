@@ -1,17 +1,30 @@
 //! Row locks that must keep others away, and latches that must not be held
 //! or needed while a transaction waits for a row lock.
 
-use std::{cell::RefCell, pin::pin, sync::atomic::Ordering::Relaxed};
+use std::{
+    cell::RefCell, ops::RangeInclusive, pin::pin,
+    sync::atomic::Ordering::Relaxed,
+};
 
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 use rstest::rstest;
 use tokio::task::JoinHandle;
 
-use super::{api0lsn_tests::config_in, *};
+use super::{
+    api0ahead_tests::{Setup, leaves},
+    api0insert_tests::Planted,
+    api0lsn_tests::config_in,
+    *,
+};
 use crate::{
+    btr::btr0btr::MERGES_FILL_PAGES,
+    buf::pool::ReadAhead,
     innodb::innodb0types::TrxId,
     lock::lock0types::LockMode,
     page::page0page::PAGE_HEAP_NO_SUPREMUM,
     row::row0test::scan,
+    srv::{KeyFormat, PageFormat},
     tests::{
         test0event::{DeletedRowRestored, Recorder, TrxCommitted},
         test0rules::{Plant, plant},
@@ -1449,4 +1462,212 @@ async fn a_reader_is_rolled_back_or_prepared() {
     assert!(sys.trx_list().is_empty());
     assert_eq!(sys.n_read_views(), 0);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Others split, merge and discard the pages beside a gap that a locking read
+/// has locked. Nobody can insert into it until the reader ends, whether a merge
+/// may fill a page, as in 1.0.6, or not.
+#[rstest]
+#[case(KeyFormat::Typed, PageFormat::Plain)]
+#[case(KeyFormat::Normalized, PageFormat::Plain)]
+#[case(KeyFormat::Normalized, PageFormat::Prefix)]
+#[case(KeyFormat::Normalized, PageFormat::Truncated)]
+#[tokio::test]
+async fn locked_gaps_outlive_splits_and_merges(
+    #[case] keys: KeyFormat,
+    #[case] format: PageFormat,
+    #[values(false, true)] merges_fill_pages: bool,
+) {
+    let seed = std::env::var("GAPS_SEED").map_or(1, |s| s.parse().unwrap());
+    gaps_stay_locked(keys, format, merges_fill_pages, seed).await;
+}
+
+/// The test above notices each way to lose the locks, if not with the first
+/// seed, then with another.
+#[rstest]
+#[case(Plant::SplitOpensGap)]
+#[case(Plant::MergeLeftOpensGap)]
+#[case(Plant::MergeRightOpensGap)]
+#[case(Plant::DiscardOpensGap)]
+#[tokio::test]
+#[should_panic(expected = "went into a locked gap")]
+async fn a_lock_lost_by_a_split_or_a_merge_is_found(#[case] bug: Plant) {
+    let _planted = Planted::new(bug);
+    for seed in 1..10 {
+        gaps_stay_locked(KeyFormat::Typed, PageFormat::Plain, false, seed)
+            .await;
+    }
+}
+
+async fn gaps_stay_locked(
+    keys: KeyFormat,
+    format: PageFormat,
+    merges_fill_pages: bool,
+    seed: u64,
+) {
+    /// The rows are 1000, 2000, ..., and gap `i` is the one behind row `i`.
+    const ROWS: u32 = 200;
+    MERGES_FILL_PAGES.set(merges_fill_pages);
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let dir = tempfile::tempdir().unwrap();
+    let s = Setup { keys, format, frames: 1024, ..Setup::new(ReadAhead::Off) };
+    let (e, _) = s.start(dir.path()).await;
+    e.database_create("db").await.unwrap();
+    let trx = begin(&e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_create(&schema("db/t")).await.unwrap();
+    let rows: Vec<_> = (1..=ROWS).map(|i| i * 1000).collect();
+    insert_rows(&e, &trx, &rows).await;
+    trx.commit().await.unwrap();
+
+    let (mut splits, mut merges) = (0, 0);
+    for round in 0..120 {
+        // The first page has no left neighbour, and the last no right one.
+        let from = match round % 3 {
+            0 => rng.random_range(0..40),
+            1 => rng.random_range(40..ROWS - 40),
+            _ => rng.random_range(ROWS - 40..=ROWS),
+        };
+        // The gap alone, where no row is, or a range with its rows.
+        let n_rows = rng.random_range(0..4);
+        let to = (from + u32::max(n_rows, 1) - 1).min(ROWS);
+        // Many rows go again, by a rollback or by purge. They are in the next
+        // gaps, which nobody locks, or also in the locked ones. Then the reader
+        // has locked what goes, and the locks have to go to what is left.
+        let by_purge = rng.random_bool(0.5);
+        let inside = rng.random_bool(0.5) && (by_purge || n_rows == 0);
+        let (n, side) = (rng.random_range(20..240), rng.random_range(0..3));
+        let left = (from > 0 && side != 0).then(|| from - 1);
+        let right = (to < ROWS && side != 1).then_some(to + 1);
+        let mut more: Vec<_> = left
+            .into_iter()
+            .chain((from..=to).filter(|_| inside))
+            .chain(right)
+            .flat_map(|gap| (1..=n).map(move |i| gap * 1000 + i * 4 + 3))
+            .collect();
+
+        let n_leaves = leaves(&e).await.len();
+        // Purge leaves what a reader could still see, so this one begins after
+        // the rows are deleted.
+        let old = hold_purge(&e).await;
+        let filler = begin(&e).await;
+        let (reader, filler) = if by_purge {
+            insert_rows(&e, &filler, &more).await;
+            filler.commit().await.unwrap();
+            if rng.random_bool(0.5) {
+                // As in a rollback. Then more pages are discarded.
+                more.reverse();
+            }
+            delete_rows(&e, &more).await;
+            (lock_gaps(&e, from, n_rows, &mut rng).await, None)
+        } else if inside {
+            insert_rows(&e, &filler, &more).await;
+            (lock_gaps(&e, from, n_rows, &mut rng).await, Some(filler))
+        } else {
+            let reader = lock_gaps(&e, from, n_rows, &mut rng).await;
+            insert_rows(&e, &filler, &more).await;
+            (reader, Some(filler))
+        };
+        let n_full = leaves(&e).await.len();
+        splits += usize::from(n_full > n_leaves);
+        let mut waiting = Vec::new();
+        insert_into_gaps(&e, from..=to, 501, &mut waiting).await;
+        old.commit().await.unwrap();
+        if let Some(filler) = filler {
+            filler.rollback().await.unwrap();
+        }
+        // A row that gets in is one more, and purge never gets there.
+        tokio::select! {
+            () = purged(&e, ROWS as usize) => {}
+            () = one_ends(&waiting) => {}
+        }
+        merges += usize::from(leaves(&e).await.len() < n_full);
+        insert_into_gaps(&e, from..=to, 502, &mut waiting).await;
+
+        reader.commit().await.unwrap();
+        let mut inserted = Vec::new();
+        for (id, task) in waiting {
+            task.await.unwrap().unwrap();
+            inserted.push(id);
+        }
+        delete_rows(&e, &inserted).await;
+        purged(&e, ROWS as usize).await;
+    }
+    assert!(splits > 40 && merges > 40, "{splits} splits, {merges} merges");
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A transaction that has locked the gap behind row `from` of
+/// [`gaps_stay_locked`] by a search for a row that isn't there, or `n_rows`
+/// rows from there on and the gaps before them.
+async fn lock_gaps(
+    e: &Engine,
+    from: u32,
+    n_rows: u32,
+    rng: &mut ChaCha8Rng,
+) -> Trx {
+    let reader = begin(e).await;
+    let mode = [LckMode::S, LckMode::X][rng.random_range(0..2)];
+    let mut c = locking(e, &reader, mode).await;
+    if n_rows > 0 {
+        c.set_match_mode(MatchMode::Closest);
+    }
+    let mut r = find(&mut c, from * 1000 + 500).await.map(drop);
+    for _ in 1..n_rows {
+        // At the end of the index it locks the last gap.
+        if r.is_ok() {
+            r = c.next().await;
+        }
+    }
+    drop(c);
+    match n_rows {
+        0 => assert_eq!(r.unwrap_err(), DbErr::RecordNotFound),
+        _ => assert!(r.is_ok() || r.unwrap_err() == DbErr::EndOfIndex),
+    }
+    reader
+}
+
+type Waiting = Vec<(u32, JoinHandle<Result<()>>)>;
+
+async fn one_ends(waiting: &Waiting) {
+    while !waiting.iter().any(|(_, task)| task.is_finished()) {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
+/// Each locked gap gets an insert at `at` behind its row, which has to wait.
+async fn insert_into_gaps(
+    e: &Engine,
+    gaps: RangeInclusive<u32>,
+    at: u32,
+    waiting: &mut Waiting,
+) {
+    for gap in gaps {
+        let id = gap * 1000 + at;
+        waiting.push((id, inserts(e, id)));
+        let locks = &e.srv().unwrap().lock_sys;
+        // Also none of those that waited before.
+        while locks.n_suspended() < waiting.len() {
+            let got_in = waiting.iter().find(|(_, t)| t.is_finished());
+            assert!(got_in.is_none(), "{got_in:?} went into a locked gap");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+}
+
+async fn insert_rows(e: &Engine, trx: &Trx, ids: &[u32]) {
+    for id in ids {
+        insert_padded(e, trx, *id, &[b'x'; 400]).await.unwrap();
+    }
+}
+
+async fn delete_rows(e: &Engine, ids: &[u32]) {
+    let trx = begin(e).await;
+    let mut c = locking(e, &trx, LckMode::X).await;
+    for id in ids {
+        find(&mut c, *id).await.unwrap();
+        c.delete_row().await.unwrap();
+    }
+    drop(c);
+    trx.commit().await.unwrap();
 }
