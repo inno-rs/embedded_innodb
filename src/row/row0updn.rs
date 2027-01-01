@@ -836,8 +836,7 @@ pub(crate) fn row_try_change(
     {
         return None;
     }
-    let now = env.table(id)?;
-    if !Arc::ptr_eq(&now, table) || now.dict.dropped {
+    if !env.is_current(table) {
         return None;
     }
     let fields: Vec<usize>;

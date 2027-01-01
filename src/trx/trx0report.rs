@@ -232,20 +232,18 @@ impl Trx {
         {
             return Ok(None);
         }
-        let undo_no = {
-            let i = self.lock_inner();
-            // A dictionary operation may have to mark the log.
-            if i.state != TrxState::Active
-                || i.dict_operation != TrxDictOp::None
-            {
-                return Ok(None);
-            }
-            i.undo_no
-        };
         let mut logs = self.undo_logs();
         let Some(undo) = log_of(&mut logs, undo_type) else {
             return Ok(None);
         };
+        let mut inner = self.lock_inner();
+        // A dictionary operation may have to mark the log.
+        if inner.state != TrxState::Active
+            || inner.dict_operation != TrxDictOp::None
+        {
+            return Ok(None);
+        }
+        let undo_no = inner.undo_no;
         let was_half = io.has_half_change();
         // Otherwise the self-check of a debug build finds the bytes first.
         #[cfg(test)]
@@ -270,10 +268,10 @@ impl Trx {
         undo.top_offset = offset;
         undo.top_undo_no = undo_no;
         let roll_ptr = undo.roll_ptr(undo.last_page_no, offset);
-        drop(logs);
+        self.written(&mut inner, undo_no + 1, changed);
+        drop((inner, logs));
         // The rollback finds that the row hasn't changed.
         io.whole_after(was_half);
-        self.written(undo_no + 1, changed);
         probe!(locked, UndoPut {});
         Ok(Some(Ok(roll_ptr)))
     }
@@ -475,7 +473,7 @@ impl Trx {
             }
         }
         *log_of(&mut self.undo_logs(), undo_type) = Some(undo);
-        self.written(plan.undo_no + 1, plan.changed);
+        self.written(&mut self.lock_inner(), plan.undo_no + 1, plan.changed);
         Ok(roll_ptr)
     }
 }

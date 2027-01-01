@@ -316,6 +316,14 @@ impl RowEnv {
         self.tables.read().get(&id).cloned()
     }
 
+    /// Whether `table` is the current definition of its table, which isn't
+    /// dropped.
+    pub(crate) fn is_current(&self, table: &Arc<RowTable>) -> bool {
+        let tables = self.tables.read();
+        tables.get(&table.id()).is_some_and(|now| Arc::ptr_eq(now, table))
+            && !table.dict.dropped
+    }
+
     /// Takes the IX lock on `table` for a statement of `trx` that modifies
     /// its rows, then replaces `table` by its current definition: a cursor
     /// can be older than an index, and an index can be created during the
