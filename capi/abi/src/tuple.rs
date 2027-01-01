@@ -245,7 +245,7 @@ read_fns! {
 }
 
 macro_rules! write_fns {
-    ($($cname:ident, $rust:ident, $t:ty;)+) => {$(
+    ($($cname:ident, $rust:ident, $try:ident, $t:ty;)+) => {$(
         #[doc = concat!("`", stringify!($cname), "`. `DB_DATA_MISMATCH` if the ",
             "column type does not match.")]
         #[unsafe(no_mangle)]
@@ -254,22 +254,29 @@ macro_rules! write_fns {
             col_no: c_int,
             val: $t,
         ) -> ib_err_t {
-            with_tuple(stringify!($cname), ib_tpl, |t| t.$rust(col_int(col_no)?, val))
+            // As in [`value`]. A negative number is no column.
+            // SAFETY: handle argument.
+            if let Some(t) = unsafe { ib_tpl.as_mut() }
+                && t.tpl.$try(col_no as usize, val)
+            {
+                return DbErr::Success.as_i32();
+            }
+            ordinary(|| with_tuple(stringify!($cname), ib_tpl, |t| t.$rust(col_int(col_no)?, val)))
         }
     )+};
 }
 
 write_fns! {
-    ib_tuple_write_i8, write_i8, i8;
-    ib_tuple_write_i16, write_i16, i16;
-    ib_tuple_write_i32, write_i32, i32;
-    ib_tuple_write_i64, write_i64, i64;
-    ib_tuple_write_u8, write_u8, u8;
-    ib_tuple_write_u16, write_u16, u16;
-    ib_tuple_write_u32, write_u32, u32;
-    ib_tuple_write_u64, write_u64, u64;
-    ib_tuple_write_float, write_float, f32;
-    ib_tuple_write_double, write_double, f64;
+    ib_tuple_write_i8, write_i8, try_write_i8, i8;
+    ib_tuple_write_i16, write_i16, try_write_i16, i16;
+    ib_tuple_write_i32, write_i32, try_write_i32, i32;
+    ib_tuple_write_i64, write_i64, try_write_i64, i64;
+    ib_tuple_write_u8, write_u8, try_write_u8, u8;
+    ib_tuple_write_u16, write_u16, try_write_u16, u16;
+    ib_tuple_write_u32, write_u32, try_write_u32, u32;
+    ib_tuple_write_u64, write_u64, try_write_u64, u64;
+    ib_tuple_write_float, write_float, try_write_float, f32;
+    ib_tuple_write_double, write_double, try_write_double, f64;
 }
 
 /// `ib_tuple_clear`: sets every column to SQL NULL and returns the handle
