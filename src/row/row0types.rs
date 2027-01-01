@@ -18,7 +18,7 @@ use crate::{
     innodb::innodb0types::{DbErr, UNIV_SQL_NULL},
     page::{page0key::page_rec_copy_in, page0page::page_has_lost_format},
     rem::{
-        rem0key::KeyCol,
+        rem0key::{KeyCol, KeyKind},
         rem0rec::{
             REC_INFO_DELETED_FLAG, RecMemory, RecOffsets,
             rec_convert_dtuple_to_owned, rec_get_info_bits, rec_get_nth_field,
@@ -181,6 +181,32 @@ pub struct RowIndex {
     pub keys: Vec<KeyCol>,
     /// The number of the column of each field.
     col_nos: Vec<usize>,
+    /// How the values of [`keys`](Self::keys) are in a record.
+    pub(super) stored_keys: StoredKeys,
+}
+
+/// How the values of the key columns of an index are in a record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StoredKeys {
+    /// As they are. In a COMPACT record, they also have the right lengths.
+    Values,
+    /// As they are, but some can be behind a marker for SQL NULL or have a wrong
+    /// length.
+    Unchecked,
+    /// Some have to be decoded.
+    Encoded,
+}
+
+impl StoredKeys {
+    fn of(keys: &[KeyCol], comp: bool) -> Self {
+        if !keys.iter().all(|k| matches!(k.kind, KeyKind::Raw(_))) {
+            StoredKeys::Encoded
+        } else if !comp || keys.iter().any(|k| k.nullable) {
+            StoredKeys::Unchecked
+        } else {
+            StoredKeys::Values
+        }
+    }
 }
 
 impl RowIndex {
@@ -236,7 +262,8 @@ impl RowIndex {
         def.format_zip =
             table.format() >= crate::dict::dict0mem::DICT_TF_FORMAT_ZIP;
         let col_nos = index.fields.iter().map(|f| f.col().ind).collect();
-        RowIndex { dict: index, def, keys, col_nos }
+        let stored_keys = StoredKeys::of(&keys, comp);
+        RowIndex { dict: index, def, keys, col_nos, stored_keys }
     }
 
     /// `dict_index_is_clust`.
