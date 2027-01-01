@@ -27,7 +27,10 @@ mod tests {
         fut::fut0lst::{FilAddr, flst_get_len},
         innodb::innodb0types::DbErr,
         lock::{lock0lock::LockSys, lock0trx::IsolationLevel},
-        read::{read0read::ReadView, row0vers::try_get_undo_rec},
+        read::{
+            read0read::ReadView, read0read_tests::tests::insert,
+            row0vers::try_get_undo_rec,
+        },
         trx::{
             trx0purge::{
                 CUT_BATCHES, PURGE_BATCH_PAGES, PURGE_DISTANCE, PurgeRec,
@@ -39,10 +42,12 @@ mod tests {
                 trx_undo_rec_parse,
             },
             trx0rseg::{
-                RsegHeader, TRX_RSEG, TRX_RSEG_HISTORY, trx_rseg_header_create,
+                OldestLog, RsegHeader, TRX_RSEG, TRX_RSEG_HISTORY,
+                trx_rseg_header_create,
             },
             trx0sys::{PURGE_WAKE_LOGS, TrxSys},
             trx0trx::Trx,
+            trx0undo::Xid,
         },
     };
 
@@ -81,6 +86,11 @@ mod tests {
     }
 
     async fn reopen(sys: &TrxSys) -> TrxSys {
+        reopen_recovered(sys).await.0
+    }
+
+    /// Returns the transactions that recovery has found as well.
+    async fn reopen_recovered(sys: &TrxSys) -> (TrxSys, Vec<Arc<Trx>>) {
         let mut g = sys.io().mtr().await.unwrap();
         let mut img = Vec::new();
         for p in 0..1280 {
@@ -89,7 +99,8 @@ mod tests {
         drop(g);
         let mut io = MemSpaces::new();
         io.load_space(0, &img);
-        sys_from(io).await
+        let io = crate::mtr::mtr0env::PageEnv::from(io);
+        TrxSys::open(io, LockSys::new()).await.unwrap()
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -547,6 +558,86 @@ mod tests {
         tokio::time::sleep(second).await;
         assert_eq!(sys.history_len(), 0);
         task.shutdown().await.unwrap();
+        check_space(&sys).await;
+    }
+
+    /// The hint of the oldest log of each segment, but the empty ones.
+    fn oldest_logs(sys: &TrxSys) -> Vec<(usize, OldestLog)> {
+        let logs = sys.rseg_hints().map(|(id, h)| (id, h.oldest()));
+        logs.filter_map(|(id, log)| Some((id, log?))).collect()
+    }
+
+    /// The insert log of a transaction never comes into the history, so its
+    /// number is there only once, and no two logs have the same. If two segments
+    /// had a log with the same number nevertheless, purge would begin with the
+    /// segment with the lowest id. In debug builds, purge compares each choice
+    /// with a search of all segments.
+    #[tokio::test]
+    async fn logs_with_equal_numbers_are_taken_by_segment() {
+        let sys = sys_with_rsegs().await;
+        for key in 0..2 {
+            let level = IsolationLevel::RepeatableRead;
+            let t = sys.trx_begin(level).await.unwrap();
+            insert(&t, &[9, key], &[0]).await;
+            modify(&t, &[key], Kind::Del, 4).await;
+            let logs = t.undo_logs();
+            assert!(logs.insert_undo.is_some() && logs.update_undo.is_some());
+            drop(logs);
+            t.commit().await.unwrap();
+        }
+        assert_eq!(sys.history_len(), 2);
+        let logs = oldest_logs(&sys);
+        assert_eq!(logs.len(), 2);
+        // The key of each segment's log, by the id of the segment.
+        let first_is_older = logs[0].1.trx_no < logs[1].1.trx_no;
+        let keys = if first_is_older { [[0], [1]] } else { [[1], [0]] };
+        let trx_no = logs[0].1.trx_no.min(logs[1].1.trx_no);
+        for (id, log) in logs {
+            let log = OldestLog { trx_no, ..log };
+            sys.rseg_hint(id).unwrap().set_oldest(Some(log));
+        }
+        let mut row = FakePurge::default();
+        TrxPurge::new(&sys).run_until_idle(&mut row).await.unwrap();
+        assert_eq!(row.keys(), keys);
+    }
+
+    /// A start finds the history in all segments, and a log of a prepared
+    /// transaction beside it in each. After a start, a prepared transaction has
+    /// its id as its number, as in 1.0.6, so purge stops before the logs that are
+    /// newer.
+    #[tokio::test]
+    async fn a_start_finds_history_beside_prepared_transactions() {
+        let sys = sys_with_rsegs().await;
+        for i in 0..8 {
+            if i == 2 || i == 5 {
+                let t = sys.trx_allocate();
+                t.set_support_xa(true);
+                t.start().await.unwrap();
+                modify(&t, &[i], Kind::Del, 4).await;
+                let xid = Xid { format_id: 1, ..Xid::default() };
+                t.prepare(xid).await.unwrap();
+            } else {
+                commit_mods(&sys, &[(&[i], Kind::Del)]).await;
+            }
+        }
+        let (sys, mut prepared) = reopen_recovered(&sys).await;
+        prepared.sort_by_key(|t| t.id());
+        let ids: Vec<_> =
+            prepared.iter().map(|t| t.lock_inner().rseg_id).collect();
+        assert!(ids.len() == 2 && ids[0] != ids[1], "{ids:?}");
+        assert_eq!(oldest_logs(&sys).len(), 2);
+        let purge = TrxPurge::new(&sys);
+        let mut row = FakePurge::default();
+        purge.run_until_idle(&mut row).await.unwrap();
+        assert_eq!(row.keys(), [[0], [1]]);
+        prepared[0].commit().await.unwrap();
+        purge.run_until_idle(&mut row).await.unwrap();
+        assert_eq!(row.keys(), [[0], [1], [3], [4]]);
+        prepared[1].commit().await.unwrap();
+        purge.run_until_idle(&mut row).await.unwrap();
+        // Their own logs come after all others, with the numbers of the commits.
+        assert_eq!(row.keys()[4..6], [[6], [7]]);
+        assert_eq!(oldest_logs(&sys), []);
         check_space(&sys).await;
     }
 
