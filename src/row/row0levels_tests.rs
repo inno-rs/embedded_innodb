@@ -2,8 +2,14 @@
 //! until pages split and merge on several levels at once. Then the trees and
 //! all rows are compared with a model.
 
-use std::{cmp::Ordering, collections::BTreeMap, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::BTreeMap,
+    sync::{Arc, mpsc},
+    time::Duration,
+};
 
+use parking_lot::Mutex;
 use rand::{Rng, RngCore, SeedableRng, seq::IteratorRandom};
 use rand_chacha::ChaCha8Rng;
 use rstest::rstest;
@@ -33,6 +39,7 @@ use crate::{
     page::page0page::page_get_level,
     srv::PageSplit,
     tests::{
+        test0event::{Recorder, UndoPlaceFound},
         test0pool::{PoolOpts, pool_from_env},
         test0utils::full_tests,
     },
@@ -199,6 +206,28 @@ impl Writer {
         row_update_for_client(&self.env, trx, &mut node).await?;
         to.insert(k, new);
         Ok(())
+    }
+
+    /// Begins a transaction that updates rows until its undo log has `n_pages`
+    /// pages.
+    async fn updates(
+        &mut self,
+        n_pages: usize,
+    ) -> Arc<crate::trx::trx0trx::Trx> {
+        let level = IsolationLevel::ReadCommitted;
+        let trx = self.env.sys.trx_begin(level).await.unwrap();
+        let mut to = self.rows.clone();
+        let size = || {
+            let logs = trx.undo_logs();
+            logs.update_undo.as_ref().map_or(0, |u| u.size as usize)
+        };
+        while size() < n_pages {
+            let k = to.keys().choose(&mut self.rng).unwrap().clone();
+            self.update(&trx, &mut to, k, false).await.unwrap();
+            trx.mark_sql_stat_end();
+        }
+        self.rows = to;
+        trx
     }
 
     /// One transaction. `inserts` is the share of inserts among the changes
@@ -415,4 +444,93 @@ async fn trees_of_all_formats_split_and_merge(
     if full_tests() {
         grow_and_shrink(pages, formats, split, n_tasks, frames).await;
     }
+}
+
+/// If an update doesn't fit on its compressed page, it latches all that a split
+/// needs, and then tries once more without one. Right before that, another
+/// transaction commits. Its undo segment is now the first cached one, and its
+/// page is latched. The update has found a place for its undo record already.
+///
+/// A commit latches the undo page of the last one, too. Here that one had a long
+/// log, whose segment isn't cached. Otherwise it would be the page that the
+/// update has latched, and the commit would wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn an_update_finds_the_place_of_its_undo_record_once() {
+    let pages = Pages::Zip(1024);
+    let mut opts = PoolOpts::new(pool_from_env(), 1024);
+    opts.zip_size = pages.zip_size();
+    let mut e = Env::new_pool_with(opts, TYPED.0).await;
+    let t = create(&mut e, pages).await;
+    let env = e.row_env(&[&t]);
+    let mut writers = [0, 1, 2, 3].map(|task| Writer {
+        env: env.clone(),
+        t: t.clone(),
+        pages,
+        task,
+        rng: ChaCha8Rng::seed_from_u64(task.into()),
+        rows: Model::new(),
+    });
+    for w in &mut writers {
+        while w.rows.len() < 40 {
+            w.transaction(1.0).await.unwrap();
+        }
+    }
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let n_commits = Arc::new(Mutex::new(0));
+    let purge = TrxPurge::new(&e.sys);
+    for _ in 0..12 {
+        purge.run_until_idle(&mut env.purger()).await.unwrap();
+        // Each has an undo segment of its own.
+        let last = writers[1].updates(1).await;
+        let cached = writers[2].updates(1).await;
+        let long = writers[3].updates(2).await;
+        cached.commit().await.unwrap();
+        long.commit().await.unwrap();
+        let last = Arc::new(Mutex::new(Some(last)));
+        let (env, commit, n) = (env.clone(), last.clone(), n_commits.clone());
+        let (began, commits) = mpsc::channel();
+        let _paused = events.pause_at(move |found: &UndoPlaceFound| {
+            if !found.in_tree {
+                return false;
+            }
+            let Some(trx) = commit.lock().take() else { return false };
+            let (env, (tell, told)) = (env.clone(), mpsc::channel());
+            let task = tokio::spawn(async move {
+                let page = trx
+                    .undo_logs()
+                    .update_undo
+                    .as_ref()
+                    .map(|u| u.hdr_page_no);
+                trx.commit().await.unwrap();
+                let mut m = env.io.mtr().await.unwrap();
+                m.page(0, page.unwrap()).await.unwrap();
+                let _ = tell.send(());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                m.commit().await.unwrap();
+            });
+            began.send(task).unwrap();
+            // The commit may need a page of the update, and then it waits.
+            let time = Duration::from_millis(100);
+            let told = || told.recv_timeout(time);
+            if tokio::task::block_in_place(told).is_ok() {
+                *n.lock() += 1;
+            }
+            false
+        });
+        writers[0].updates(1).await.commit().await.unwrap();
+        for task in commits.try_iter() {
+            task.await.unwrap();
+        }
+        let left = last.lock().take();
+        if let Some(trx) = left {
+            trx.commit().await.unwrap();
+        }
+    }
+    let n = *n_commits.lock();
+    println!("{n} commits came in between");
+    assert!(n > 5, "only {n} commits came in between");
+    purge.run_until_idle(&mut env.purger()).await.unwrap();
+    let all: Model = writers.into_iter().flat_map(|w| w.rows).collect();
+    check(&e, &env, &t, &all).await;
 }

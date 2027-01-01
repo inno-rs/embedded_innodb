@@ -2339,14 +2339,41 @@ pub fn btr_cur_update_in_place<IO: BtrIo + ?Sized>(
     cmpl_info: usize,
     thr: &mut Option<&mut dyn BtrTrx<IO>>,
 ) -> Result<UpdateResult, Stop> {
+    let place = UndoPlace::Find;
+    update_in_place(io, flags, cursor, index, update, cmpl_info, thr, place)
+}
+
+/// Whether an update still has to find the place for its undo record.
+#[derive(Clone, Copy, PartialEq)]
+enum UndoPlace {
+    Find,
+    /// Its caller has done that in the same mini-transaction. The update can't
+    /// wait any more, and a second search could find another place: a commit can
+    /// put its undo segment first among the cached ones.
+    Found,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_in_place<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    flags: usize,
+    cursor: &BtrCur,
+    index: &IndexDef,
+    update: &Upd,
+    cmpl_info: usize,
+    thr: &mut Option<&mut dyn BtrTrx<IO>>,
+    place: UndoPlace,
+) -> Result<UpdateResult, Stop> {
     debug_assert!(!index.is_ibuf());
     let rec_size = {
         let p = frame(io, cursor.page)?;
         page_rec_get_offsets(p, cursor.rec, index, usize::MAX)?.size()
     };
     rec_modify_check_and_lock(io, flags, cursor, index, thr)?;
-    let upd = Some(update);
-    upd_undo_reserve(io, flags, cursor, index, upd, cmpl_info, thr)?;
+    if place == UndoPlace::Find {
+        let upd = Some(update);
+        upd_undo_reserve(io, flags, cursor, index, upd, cmpl_info, thr)?;
+    }
     let (p, z) = io.page_zip(cursor.page)?;
     let free_bits = z.is_some() && !index.is_clust() && page_is_leaf(p);
     if free_bits {
@@ -2418,6 +2445,21 @@ pub fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
     cmpl_info: usize,
     thr: &mut Option<&mut dyn BtrTrx<IO>>,
 ) -> Result<UpdateResult, Stop> {
+    let place = UndoPlace::Find;
+    optimistic_update(io, flags, cursor, index, update, cmpl_info, thr, place)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn optimistic_update<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    flags: usize,
+    cursor: &mut BtrCur,
+    index: &IndexDef,
+    update: &Upd,
+    cmpl_info: usize,
+    thr: &mut Option<&mut dyn BtrTrx<IO>>,
+    place: UndoPlace,
+) -> Result<UpdateResult, Stop> {
     debug_assert_eq!(io.page_latch(cursor.page), Some(PageLatch::X));
     debug_assert!(!index.is_ibuf());
     let page = cursor.page;
@@ -2425,8 +2467,8 @@ pub fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
         let p = frame(io, page)?;
         let offsets = page_rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
         if !row_upd_changes_field_size_or_external(index, &offsets, update) {
-            return btr_cur_update_in_place(
-                io, flags, cursor, index, update, cmpl_info, thr,
+            return update_in_place(
+                io, flags, cursor, index, update, cmpl_info, thr, place,
             );
         }
         if offsets.any_extern() || update.fields.iter().any(|f| f.new_val.ext)
@@ -2454,7 +2496,9 @@ pub fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
     if zip {
         // All that can stop comes before the recompression.
         rec_modify_check_and_lock(io, flags, cursor, index, thr)?;
-        upd_undo_reserve(io, flags, cursor, index, upd, cmpl_info, thr)?;
+        if place == UndoPlace::Find {
+            upd_undo_reserve(io, flags, cursor, index, upd, cmpl_info, thr)?;
+        }
         if !index.is_clust() && leaf {
             ibuf_try_latch_bitmap_page(io, page)?;
         }
@@ -3147,8 +3191,9 @@ pub fn btr_cur_pessimistic_update<IO: BtrIo + ?Sized>(
         latch_space_for(io, index, &plan, reserve.as_ref(), thr, ahead)?;
     let mut change = || {
         if zip {
-            let r = btr_cur_optimistic_update(
-                io, flags, cursor, index, update, cmpl_info, thr,
+            let place = UndoPlace::Found;
+            let r = optimistic_update(
+                io, flags, cursor, index, update, cmpl_info, thr, place,
             );
             optim = after_the_plan(r)?;
             if optim == UpdateResult::Success {

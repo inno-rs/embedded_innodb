@@ -235,6 +235,14 @@ pub(crate) struct NextIndex {
 #[derive(Debug, Clone)]
 pub(crate) struct ChangeLocksRow;
 
+/// A change of a row has found the place for its undo record, and has all its
+/// latches.
+#[derive(Debug, Clone)]
+pub(crate) struct UndoPlaceFound {
+    /// It has the tree latched, to split or merge pages.
+    pub(crate) in_tree: bool,
+}
+
 /// `read_row` has to wait before it can go on with a long value of its row. It
 /// has no latch.
 #[derive(Debug, Clone)]
