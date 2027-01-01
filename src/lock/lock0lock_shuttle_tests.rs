@@ -267,9 +267,197 @@ fn cancellation_meets_grant() {
     });
 }
 
+/// A transaction of a circle. It ends before it releases its locks, as a real
+/// one does.
+struct InCircle {
+    id: u64,
+    undo_no: u64,
+    has_ended: std::sync::atomic::AtomicBool,
+}
+
+impl LockTrx for InCircle {
+    fn id(&self) -> TrxId {
+        TrxId(self.id)
+    }
+
+    fn undo_no(&self) -> u64 {
+        self.undo_no
+    }
+
+    fn is_active(&self) -> bool {
+        !self.has_ended.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// What a transaction has that the next one in the circle waits for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Has {
+    /// An intention lock on a table, which the other wants to read.
+    Table,
+    /// The lock of a row.
+    Row,
+    /// The lock of a gap, into which the other wants to insert.
+    Gap,
+    /// It has changed a row. Its lock comes into the queue only when the other
+    /// wants to change that row, too.
+    Change,
+}
+
+impl Has {
+    /// `trx` gets it. The number of the transaction says which row or table.
+    fn get(self, sys: &LockSys, n: usize, trx: &TrxHandle) -> LockStatus {
+        let (x, s) = (LockMode::X.bits(), LockMode::S.bits());
+        match self {
+            Has::Table => {
+                sys.lock_table(0, trx, 100 + n as u64, LockMode::IX).unwrap()
+            }
+            Has::Row => {
+                sys.rec_lock(false, x, page(), 2 + n, IDX, trx).unwrap()
+            }
+            Has::Gap => {
+                let gap = s | LOCK_GAP;
+                sys.rec_lock(false, gap, page(), 2 + n, IDX, trx).unwrap()
+            }
+            Has::Change => LockStatus::Granted,
+        }
+    }
+
+    /// `trx` wants what it can't have beside `holder`.
+    fn want(
+        self,
+        sys: &LockSys,
+        n: usize,
+        trx: &TrxHandle,
+        holder: &TrxHandle,
+    ) -> Result<LockStatus, DbErr> {
+        let heap_no = 2 + n;
+        match self {
+            Has::Table => sys.lock_table(0, trx, 100 + n as u64, LockMode::S),
+            Has::Row => {
+                let x = LockMode::X.bits();
+                sys.rec_lock(false, x, page(), heap_no, IDX, trx)
+            }
+            Has::Gap => {
+                let r = sys.rec_insert_check_and_lock(
+                    0,
+                    trx,
+                    page(),
+                    heap_no,
+                    IDX,
+                );
+                r.map(|check| check.status)
+            }
+            Has::Change => sys.clust_rec_modify_check_and_lock(
+                0,
+                trx,
+                page(),
+                heap_no,
+                IDX,
+                Some(holder),
+            ),
+        }
+    }
+}
+
+/// Two or three transactions wait for each other in a circle, whoever comes
+/// last. Each link of the circle is a lock of any kind. Sometimes the first
+/// transaction gets its own lock only while the others begin to wait behind it.
+/// One is rolled back, and the others get on.
+async fn a_circle() {
+    let sys = LockSys::with_lock_wait_timeout(None);
+    let n = thread_rng().gen_range(2..4);
+    let trxs: Vec<_> = (0..n)
+        .map(|i| {
+            Arc::new(InCircle {
+                id: i as u64 + 1,
+                undo_no: thread_rng().gen_range(0..3),
+                has_ended: Default::default(),
+            })
+        })
+        .collect();
+    let all = [Has::Table, Has::Row, Has::Gap, Has::Change];
+    let has: Vec<_> =
+        (0..n).map(|_| all[thread_rng().gen_range(0..4)]).collect();
+    // Who has the lock that the first one wants to have in the circle.
+    let before = trx(9);
+    let mut is_late = thread_rng().gen_bool(0.5);
+    is_late &= match has[0] {
+        Has::Table => {
+            sys.lock_table(0, &before, 100, LockMode::X).unwrap().is_granted()
+        }
+        Has::Row => Has::Row.get(&sys, 0, &before).is_granted(),
+        Has::Gap | Has::Change => false,
+    };
+    if !is_late {
+        sys.release(before.id());
+    }
+    let mut firsts = Vec::new();
+    for (i, t) in trxs.iter().enumerate() {
+        let t: TrxHandle = t.clone();
+        let ix = sys.lock_table(0, &t, TABLE, LockMode::IX).unwrap();
+        assert!(ix.is_granted());
+        firsts.push(match has[i].get(&sys, i, &t) {
+            LockStatus::Granted => None,
+            LockStatus::Waiting(w) => Some(w),
+        });
+        assert_eq!(firsts[i].is_some(), i == 0 && is_late);
+    }
+    let mut tasks = Vec::new();
+    for (i, first) in firsts.into_iter().enumerate() {
+        let (sys, has, trxs) = (sys.clone(), has.clone(), trxs.clone());
+        tasks.push(spawn(async move {
+            let t: TrxHandle = trxs[i].clone();
+            if let Some(first) = first {
+                first.wait().await.unwrap();
+            }
+            let next = (i + 1) % n;
+            let holder: TrxHandle = trxs[next].clone();
+            let r = match has[next].want(&sys, next, &t, &holder) {
+                Ok(LockStatus::Granted) => Ok(()),
+                Ok(LockStatus::Waiting(w)) => w.wait().await,
+                Err(e) => Err(e),
+            };
+            sys.validate().unwrap();
+            let ended = &trxs[i].has_ended;
+            ended.store(true, std::sync::atomic::Ordering::Relaxed);
+            sys.release(t.id());
+            r
+        }));
+    }
+    if is_late {
+        sys.release(before.id());
+    }
+    let mut results = Vec::new();
+    for t in tasks {
+        results.push(t.await.unwrap());
+    }
+    let victims = results.iter().filter(|r| **r == Err(DbErr::Deadlock));
+    assert_eq!(victims.count(), 1, "{has:?}: {results:?}");
+    let others = results.iter().filter(|r| r.is_ok());
+    assert_eq!(others.count(), n - 1, "{has:?}: {results:?}");
+    assert_empty(&sys);
+}
+
+#[test]
+fn each_circle_is_found() {
+    check(|| block_on(a_circle()));
+}
+
 // -------------------------------------------------------------------
-// A bug planted on purpose, to show that Shuttle finds such a thing.
+// Bugs planted on purpose, to show that Shuttle finds such things.
 // -------------------------------------------------------------------
+
+/// `LockState::may_be_waited_for` forgets those who wait for a table.
+pub(super) const TABLE_WAIT_OVERLOOKED: &str = "table_wait_overlooked";
+/// It forgets that somebody can wait for a row that the transaction has.
+pub(super) const ROW_LOCK_OVERLOOKED: &str = "row_lock_overlooked";
+
+#[test]
+fn planted_oversights_are_found() {
+    let test = concat!(module_path!(), "::each_circle_is_found");
+    assert_bug_is_found(test, TABLE_WAIT_OVERLOOKED, "deadlock");
+    assert_bug_is_found(test, ROW_LOCK_OVERLOOKED, "deadlock");
+}
 
 pub(super) const TWO_STEPS: &str = "time_out_in_two_steps";
 const TIMED_OUT_WITH_LOCK: &str = "the wait timed out, but has the lock";

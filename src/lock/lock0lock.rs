@@ -427,6 +427,8 @@ struct LockState {
     tables: IdMap<u64, Vec<LockId>>,
     trxs: IdMap<TrxId, TrxEntry>,
     next_lock_id: u64,
+    /// How many requests wait for a lock on a table.
+    n_table_waits: usize,
     /// See `LockSys::on_suspend`.
     #[cfg(any(test, feature = "test-hooks"))]
     on_suspend: Option<Box<dyn Fn() + Send + Sync>>,
@@ -513,7 +515,10 @@ impl LockState {
         let entry = self.trx_mut(trx_id);
         debug_assert!(entry.wait_lock.is_none());
         entry.wait_lock = Some(id);
-        self.lock_mut(id).type_mode |= LOCK_WAIT;
+        let lock = self.lock_mut(id);
+        lock.type_mode |= LOCK_WAIT;
+        let is_table = !lock.is_rec();
+        self.n_table_waits += is_table as usize;
     }
 
     /// `lock_reset_lock_and_trx_wait`.
@@ -521,10 +526,11 @@ impl LockState {
         let lock = self.lock_mut(id);
         debug_assert!(lock.is_wait());
         lock.type_mode &= !LOCK_WAIT;
-        let trx_id = lock.trx_id;
+        let (trx_id, is_table) = (lock.trx_id, !lock.is_rec());
         let entry = self.trx_mut(trx_id);
         debug_assert_eq!(entry.wait_lock, Some(id));
         entry.wait_lock = None;
+        self.n_table_waits -= is_table as usize;
     }
 
     /// `trx_end_lock_wait`: resume the suspended transaction.
@@ -1319,6 +1325,9 @@ impl LockState {
         if is_planted(Plant::NoDeadlockCheck) {
             return false;
         }
+        if !self.may_be_waited_for(trx_id, lock) {
+            return false;
+        }
         let mut cost = 0usize;
         loop {
             for entry in self.trxs.values_mut() {
@@ -1349,6 +1358,36 @@ impl LockState {
                 DeadlockResult::NoDeadlock => return false,
             }
         }
+    }
+
+    /// Whether somebody may wait for a lock that `trx_id` has beside its new
+    /// request `lock`. If nobody does, the request closes no circle, and there
+    /// is nothing to search for. Nobody waits for the request itself, because
+    /// it is the last one in its queue.
+    ///
+    /// This doesn't look into the queues, so it can say yes although nobody
+    /// waits. Most transactions that change a single row have only an intention
+    /// lock on its table. If the row is popular, the search would visit all who
+    /// wait for it, while nobody can use the lock table.
+    ///
+    /// An implicit lock needs no care: whoever wants to wait for one first
+    /// puts it into the queue (`convert_impl_to_expl`).
+    ///
+    /// 1.0.6 always searches, and rolls back the requester if that takes too
+    /// long. Without a search, that doesn't happen.
+    fn may_be_waited_for(&self, trx_id: TrxId, lock: LockId) -> bool {
+        let is_table = !self.lock(lock).is_rec();
+        let others_wait = self.n_table_waits > is_table as usize;
+        #[cfg(all(test, innodb_shuttle))]
+        let others_wait = others_wait
+            && !bug_is_planted(shuttle_tests::TABLE_WAIT_OVERLOOKED);
+        let mut others =
+            self.trx(trx_id).locks.iter().filter(|id| **id != lock);
+        let has_rec = others.any(|id| self.lock(*id).is_rec());
+        #[cfg(all(test, innodb_shuttle))]
+        let has_rec =
+            has_rec && !bug_is_planted(shuttle_tests::ROW_LOCK_OVERLOOKED);
+        others_wait || has_rec
     }
 
     /// `lock_deadlock_recursive`.
@@ -1562,6 +1601,10 @@ impl LockState {
     /// `lock_rec_queue_validate`, `lock_table_queue_validate`).
     fn validate(&self, check_waiters_blocked: bool) -> Result<(), String> {
         let mut seen = 0usize;
+        let waits = |l: &&Lock| !l.is_rec() && l.is_wait();
+        if self.locks.values().filter(waits).count() != self.n_table_waits {
+            return Err("wrong number of waits for tables".into());
+        }
         for (page_id, queue) in &self.rec_hash {
             if queue.is_empty() {
                 return Err(format!("empty queue for {page_id:?}"));
