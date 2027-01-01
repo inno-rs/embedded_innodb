@@ -10,6 +10,21 @@ numbers can't be compared with these.
 
 ---
 
+## 2027-01-01 — Purge keeps up with many updates (#901)
+
+**What was measured:** updates of random rows, and the length of the history meanwhile, when purge frees one undo segment at a time, up to 2 or up to 8
+([issue #901](https://github.com/inno-rs/inno-rs/issues/901)).
+**Commit:** b9dde11d with 427de0f5 on top, without and with the groups.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files in memory (`/dev/shm`), nothing else running. The program had all 64 processors, or 12.
+**Method:** 8 or 32 threads update random rows of 1 KB for 8 seconds, each in its own transaction, in a table of 100 000 rows and a pool of 1 GB, with `flush_log_at_trx_commit=0`. Three rounds, the second
+in the other order.
+
+The table with all ranges is in [Purge](../concepts/purge.md#several-undo-segments-are-freed-together). Before, the history grew during the whole load in three of the four cases, to between 246 622 and 592 545 logs. With groups of 8 it
+doesn't grow in any of them. With 12 processors and 32 threads it settles at about 20 000, otherwise it is at most 5 924 long.
+
+The updates while the load lasts, compared with the version before: 8.6 % fewer with 8 threads on 64 processors, 0.8 % more with 32 threads, and on 12 processors 1.2 % fewer with 8 threads and 6.0 % fewer
+with 32. The version before has more because purge falls behind. If the time until the history is empty counts as well, groups of 8 are ahead by 2.5 %, 0.6 %, 16.2 % and 15.0 %.
+
 ## 2027-01-01 — A limit for the history that holds (#901)
 
 **What was measured:** updates with `max_purge_lag`, which did nothing while any read view was open

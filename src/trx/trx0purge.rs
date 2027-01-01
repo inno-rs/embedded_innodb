@@ -280,19 +280,32 @@ struct Truncated {
 
 impl Truncation {
     /// Passes the logs that stay on their page together, up to the end of the
-    /// page, and otherwise does one [`Self::step`]. Returns what `self` and the
-    /// rollback segment are afterwards.
+    /// page, frees up to [`MAX_FREED`] undo segments together, and otherwise
+    /// does one [`Self::step`]. Returns what `self` and the rollback segment are
+    /// afterwards.
     fn steps<IO: FspIo + ?Sized>(
+        &self,
+        io: &mut IO,
+        rseg: RsegPages,
+    ) -> Result<Truncated, Stop> {
+        ahead!(io, self.steps_low(io, rseg))
+    }
+
+    /// The one run of [`Self::steps`].
+    fn steps_low<IO: FspIo + ?Sized>(
         &self,
         io: &mut IO,
         mut rseg: RsegPages,
     ) -> Result<Truncated, Stop> {
         let mut at = self.clone();
-        let mut n_cut = 0;
+        let (mut n_cut, mut n_freed) = (0, 0);
         let mut is_end = false;
         while !is_end {
+            let n = n_cut;
             is_end = at.step(io, &mut rseg, &mut n_cut)?;
-            if !at.next_is_on_the_same_page() {
+            n_freed += usize::from(n_cut > n);
+            let more = (1..MAX_FREED).contains(&n_freed) && !at.freeing;
+            if !more && !at.next_is_on_the_same_page() {
                 break;
             }
         }
@@ -300,7 +313,7 @@ impl Truncation {
     }
 
     /// Handles one log, or frees a part of its segment. Returns `true` at the
-    /// end. `n_cut` is the number of logs it has cut off the list.
+    /// end. Adds the number of logs it has cut off the list to `n_cut`.
     fn step<IO: FspIo + ?Sized>(
         &mut self,
         io: &mut IO,
@@ -316,7 +329,7 @@ impl Truncation {
         if node.page_no == FILL_NULL {
             if self.empty && self.n_removed > 0 {
                 flst_cut_end(io, space, base, self.newest, self.n_removed)?;
-                *n_cut = self.n_removed;
+                *n_cut += self.n_removed;
             }
             return Ok(true);
         }
@@ -338,7 +351,7 @@ impl Truncation {
         }
         if trx_no >= self.limit_trx_no {
             flst_truncate_end(io, space, base, node, self.n_removed)?;
-            *n_cut = self.n_removed;
+            *n_cut += self.n_removed;
             return Ok(true);
         }
         let prev = flst_get_prev_addr(io, space, node)?;
@@ -353,7 +366,7 @@ impl Truncation {
                 return Ok(false);
             }
             self.freeing = false;
-            *n_cut = self.n_removed + 1;
+            *n_cut += self.n_removed + 1;
             self.n_removed = 0;
         } else {
             self.n_removed += 1;
@@ -436,8 +449,15 @@ pub const PURGE_BATCH_PAGES: u64 = 20;
 
 /// After how many batches the history is cut. The logs of one batch lie in
 /// about as many rollback segments, so that after each batch nearly every log
-/// would be cut off its list alone.
-pub(crate) const CUT_BATCHES: u64 = 64;
+/// would be cut off its list alone. And then a list has several undo segments
+/// to free ([`MAX_FREED`]).
+pub(crate) const CUT_BATCHES: u64 = 256;
+
+/// How many undo segments the cut frees in one mini-transaction. For each it
+/// needs the header page of the space, which the transactions want for each new
+/// undo segment. With more clients than processors, purge spent most of its time
+/// waiting for that page.
+pub(crate) const MAX_FREED: usize = 8;
 
 /// The history is cut earlier when its purged pages may take this part of the
 /// buffer pool: they shouldn't push other pages out.
@@ -873,7 +893,12 @@ impl TrxPurge {
             // dropped after it would lose count.
             let done = self.sys.io().step(|m| {
                 let before = rseg.lock().pages;
-                let done = ahead!(m, t.steps(m, before))?;
+                let done = t.steps(m, before);
+                #[cfg(all(test, innodb_shuttle))]
+                if done.is_err() && bug_is_planted(shuttle_tests::SPACE_KEPT) {
+                    shuttle_tests::keep_space(self.sys.io(), m, before.space);
+                }
+                let done = done?;
                 let mut rseg = rseg.lock();
                 rseg.curr_size -= before.curr_size - done.rseg.curr_size;
                 if done.is_end {

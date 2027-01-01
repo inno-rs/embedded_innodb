@@ -87,7 +87,7 @@ Steps 1 and 2 are done in batches of about 20 undo pages. 1.0.6 does step 3 afte
 But with 64 rollback segments, the logs of a batch are in about 20 different lists, and each
 list would be cut for one log. So the background task cuts the history
 
-- after 64 batches,
+- after 256 batches,
 - as soon as it has read undo pages worth a sixteenth of the buffer pool since the last cut,
   because these pages shouldn't push others out,
 - when nothing is left to purge and nobody has woken it for a second,
@@ -97,6 +97,52 @@ list would be cut for one log. So the background task cuts the history
 A slow shutdown and `Engine::trim_history` cut off all that has been purged. After a crash,
 the logs that weren't cut off are purged again. Nothing is left to do for them: the rows are
 gone or have a newer version, and a table may have been dropped.
+
+#### Several undo segments are freed together
+
+A log that is alone in its undo segment is cut off by freeing the segment. That needs the header
+page of the space, and so does each transaction that creates an undo segment: with rows of 1 KB,
+about one in 12. When the cut freed each segment in a mini-transaction of its own, it waited
+for this page again and again. With 12 processors, a count found that purge spent
+580 to 740 milliseconds of each second waiting for it, and the history grew as long as the load lasted.
+
+Now the cut frees up to 8 segments of a list in one mini-transaction, which has the page only
+once. For that, a list must have several segments to free, so the cut comes after 256 batches
+and not after 64. A group of 8 writes about 700 bytes of redo log. After a crash in the middle, none
+of its segments is free, and the next purge frees them. A large segment is still freed in steps of
+its own.
+
+**Measured** on 1 January 2027 on a quiet machine. Threads update random rows of 1 KB, each in its
+own transaction. The updates a second are the median of three runs of 8 seconds, with the
+range in brackets. The sustained rate divides the updates by the time of the load plus the time
+until the history is empty, and is the median as well. "Before" frees each segment alone:
+
+| Processors | Threads | Freed together | Updates a second | Sustained rate | Longest history |
+|---:|---:|---|---:|---:|---:|
+| 64 | 8 | 1 (before) | 100,502 (97,038 to 102,438) | 79,606 | 246,622 to 316,597 |
+| 64 | 8 | up to 2 | 91,009 (89,170 to 93,533) | 80,807 | 5,439 to 5,576 |
+| 64 | 8 | **up to 8** | 91,874 (90,952 to 93,930) | 81,575 | 5,204 to 5,429 |
+| 64 | 32 | 1 (before) | 77,991 (76,835 to 78,379) | 69,325 | 3,226 to 7,769 |
+| 64 | 32 | up to 2 | 77,925 (77,526 to 78,149) | 69,267 | 5,244 to 5,345 |
+| 64 | 32 | **up to 8** | 78,577 (78,168 to 78,754) | 69,769 | 5,157 to 5,172 |
+| 12 | 8 | 1 (before) | 94,688 (93,374 to 94,791) | 71,530 | 404,410 to 469,768 |
+| 12 | 8 | up to 2 | 88,600 (88,153 to 92,759) | 78,668 | 7,342 to 10,076 |
+| 12 | 8 | **up to 8** | 93,581 (92,256 to 94,373) | 83,091 | 5,743 to 5,924 |
+| 12 | 32 | 1 (before) | 92,983 (92,926 to 93,063) | 67,257 | 556,082 to 592,545 |
+| 12 | 32 | up to 2 | 90,744 (89,593 to 92,547) | 70,178 | 379,028 to 489,466 |
+| 12 | 32 | **up to 8** | 87,415 (86,823 to 87,426) | 77,358 | 19,088 to 23,008 |
+
+This has a price: up to 8.6 % fewer updates while the load lasts. Without the groups there are
+more, because purge falls behind, and its work is left for later. The history then
+fills the system tablespace, which never shrinks. With groups of 8, the history doesn't grow
+in any of the four cases. With 12 processors and 32 threads it settles at about 20,000 logs: the
+longest in each second was between 11,858 and 23,008.
+
+Purge can still fall behind, for example with more clients, or slower processors. Then
+`max_purge_lag` limits the history, at a [higher price](#the-purge-view-and-history-list). InnoDB
+1.0.6 falls behind in the same test: on 64 processors, it had 689,000 logs after 21 seconds with 8
+threads and about 46,000 updates a second, and 572,000 after 24 seconds with 32 threads and about
+25,000 (one run each).
 
 ### Freeing a large undo log
 
@@ -157,7 +203,7 @@ Once the row is removed, one step passes its undo record, goes on to the next lo
 done, and copies the next record. 1.0.6 has five mini-transactions for the same work. If the step
 has to wait for a page after it has passed the record, its repetition doesn't pass another one.
 
-**Measured** with threads that update random rows for 8 seconds, on a busy machine with 8
+**Measured** on 28 December 2026 with threads that update random rows for 8 seconds, on a busy machine with 8
 cores for the program, the longest history in three runs:
 
 | Threads | Before | Now |

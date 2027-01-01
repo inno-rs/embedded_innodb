@@ -91,7 +91,7 @@ async fn a_crash_leaves_logs_that_purge_has_read() {
     drop(c);
     trx.commit().await.unwrap();
 
-    // The task cuts them off after a second, or after 64 batches, and each
+    // The task cuts them off after a second, or after many batches, and each
     // time that it is woken counts as one.
     srv.stop_purge_task().await;
     let mut purger = srv.row_env().purger();
@@ -145,8 +145,8 @@ async fn a_crash_leaves_logs_that_purge_has_read() {
 }
 
 /// The logs that purge has read, but not cut off, take at most a sixteenth of
-/// the pool, and after 64 batches they are cut in any case. A slow shutdown
-/// leaves none.
+/// the pool, and after some more batches they are cut in any case. A slow
+/// shutdown leaves none.
 ///
 /// The test runs the batches itself and looks after each one: beside the purge
 /// task, a slow reader would miss the highest numbers.

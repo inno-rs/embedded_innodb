@@ -30,18 +30,18 @@ use crate::{
     },
     fil::{fil0fil::Fil, fil0types::FilType},
     fsp::{
-        fsp0fsp::fsp_header_init,
+        fsp0fsp::{fsp_header_init, fsp_lock_space},
         fsp0io::{FspIo, MemSpaces},
         fsp0sys::ibuf_tree_create,
     },
     fut::fut0fut::{FilePages, waiting},
-    innodb::innodb0types::{PageNo, UNIV_PAGE_SIZE},
+    innodb::innodb0types::{PageNo, SpaceId, UNIV_PAGE_SIZE},
     lock::{
         lock0lock::LockSys, lock0trx::IsolationLevel, lock0types::LockMode,
     },
     mtr::mtr0stop::Stop,
     mtr::{
-        mtr0env::{PageEnv, PoolStack},
+        mtr0env::{EnvMtr, PageEnv, PoolStack},
         mtr0mtr::{LogSink, MtrEnv, set_redo_verify},
     },
     page::page0types::PageWrite,
@@ -935,6 +935,47 @@ fn undo_reads_meet_purge() {
     });
 }
 
+/// The cut frees undo segments while transactions create new ones in the same
+/// rollback segments. Both need the header page of the space and that of the
+/// rollback segment, and take them in different orders.
+#[test]
+fn the_cut_meets_new_undo_segments() {
+    check_n(SCHEDULES / 5, || {
+        block_on(async {
+            let sys = trx_sys().await;
+            // So large that each update has an undo segment of its own.
+            let val = vec![1; UNIV_PAGE_SIZE * 4 / 5];
+            let level = IsolationLevel::RepeatableRead;
+            let mut rows = Vec::new();
+            for key in 0..6 {
+                let trx = sys.trx_begin(level).await.unwrap();
+                rows.push(insert(&trx, &[key], &val).await);
+                trx.commit().await.unwrap();
+            }
+            let update = async |sys: &TrxSys, row: &Row| {
+                let trx = sys.trx_begin(level).await.unwrap();
+                modify(&trx, row, Some(&[9])).await;
+                trx.commit().await.unwrap();
+            };
+            // Two in each rollback segment, which are freed together.
+            for row in &rows[..4] {
+                update(&sys, row).await;
+            }
+            let purge = TrxPurge::new(&sys);
+            let task = {
+                let purge = purge.clone();
+                spawn(async move { purge.run_until_idle(&mut NoRows).await })
+            };
+            for row in &rows[4..] {
+                update(&sys, row).await;
+            }
+            task.await.unwrap().unwrap();
+            purge.run_until_idle(&mut NoRows).await.unwrap();
+            assert_eq!(sys.history_len(), 0);
+        })
+    });
+}
+
 /// There is nothing to purge in the table.
 struct NoRows;
 
@@ -1000,6 +1041,8 @@ pub(crate) const EARLY_HEAP: &str = "early_heap";
 pub(crate) const PASSED_TWICE: &str = "passed_twice";
 /// The end of a log is that of the page, although another log follows there.
 pub(crate) const END_OF_PAGE: &str = "end_of_page";
+/// A step of the cut that has to wait keeps the header page of the space.
+pub(crate) const SPACE_KEPT: &str = "space_kept";
 
 /// `read_view_oldest_copy_or_open_new`.
 pub(super) fn oldest_view(
@@ -1021,6 +1064,16 @@ pub(super) fn oldest_view(
 pub(crate) fn let_others_run(n: usize) {
     for _ in 0..n {
         shuttle::thread::yield_now();
+    }
+}
+
+/// Latches the header page of `space` for good, if it is free once `m` has
+/// released its pages.
+pub(crate) fn keep_space(io: &PageEnv, m: &mut EnvMtr<'_>, space: SpaceId) {
+    m.release_since(0);
+    let mut other = block_on(io.mtr()).unwrap();
+    if fsp_lock_space(&mut other, space).is_ok() {
+        std::mem::forget(other);
     }
 }
 
@@ -1144,6 +1197,12 @@ fn planted_end_of_page_is_found() {
     let test = concat!(module_path!(), "::purge_gets_each_record_once");
     let shows = [WRONG_RECORDS, "Corruption"];
     assert_bug_shows(test, END_OF_PAGE, &shows);
+}
+
+#[test]
+fn planted_space_kept_is_found() {
+    let test = concat!(module_path!(), "::the_cut_meets_new_undo_segments");
+    assert_bug_is_found(test, SPACE_KEPT, "a wait with latches");
 }
 
 #[test]
