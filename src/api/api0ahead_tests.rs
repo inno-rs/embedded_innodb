@@ -1063,6 +1063,15 @@ async fn a_table_that_fits_is_scanned_again(
     assert!(reads[1..].iter().sum::<u64>() < 40, "{reads:?}");
 }
 
+/// How many leaves `db/t` has, in the page format of the tests.
+async fn n_leaves() -> u64 {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, _) = with_table(&Setup::new(ReadAhead::Tree), dir.path()).await;
+    let n = leaves(&e).await.len() as u64;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    n
+}
+
 /// The pool is hardly larger than the table, and full of other pages. Many of
 /// them have changes, and nobody uses them. They have to go sooner or later,
 /// although there are always enough clean pages, those of the table.
@@ -1076,8 +1085,28 @@ async fn unused_changed_pages_make_room(
     pool: PoolImpl,
     #[values(ScanMode::Off, ScanMode::Own, ScanMode::Counted)] mode: ScanMode,
 ) {
-    let reads = reads_of_repeated_scans(pool, 450, mode, 12).await;
-    assert!(reads[8..].iter().sum::<u64>() < 40, "{reads:?}");
+    // How many there are depends on the page format. The inner pages of the
+    // table need room, too.
+    let n = n_leaves().await;
+    let frames = n + n / 8;
+    let reads = reads_of_repeated_scans(pool, frames, mode, 12).await;
+    let last = |reads: &[u64]| reads[8..].iter().sum::<u64>();
+    assert!(last(&reads) < 40, "{n} leaves: {reads:?}");
+    // Now and then the pages go without the writes, and with the other pools
+    // often.
+    if pool == PoolImpl::VmCache {
+        let mut is_found = false;
+        for _ in 0..3 {
+            plant(Some(Plant::PassedNotWritten));
+            let reads = reads_of_repeated_scans(pool, frames, mode, 12).await;
+            plant(None);
+            is_found = last(&reads) >= 4 * n;
+            if is_found {
+                break;
+            }
+        }
+        assert!(is_found, "the pages go without the writes");
+    }
 }
 
 /// A table that is a bit too large for the pool. Today no page of it is there
