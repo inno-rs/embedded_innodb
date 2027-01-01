@@ -1540,17 +1540,22 @@ async fn rows_by_index_are_read_ahead(
 
 /// The tasks go through the entries of the index from leaf to leaf, each for
 /// up to twice as many rows as the one before, and find the leaves of
-/// these rows. They leave out deleted ones, which the scan doesn't look up.
+/// these rows. They leave out deleted ones, which the scan doesn't look up. They
+/// miss no leaf of the index going backward, although a split in the prefix
+/// format leaves links to the left that lead too far.
 #[rstest]
 #[tokio::test]
 async fn the_batches_of_rows_grow(
     #[values(true, false)] up: bool,
     #[values(true, false)] deletes: bool,
+    #[values(PageFormat::Plain, PageFormat::Prefix, PageFormat::Truncated)]
+    format: PageFormat,
 ) {
     let events = Recorder::default();
     let _listening = events.listen();
     let dir = tempfile::tempdir().unwrap();
-    let (e, _) = with_index(&Setup::new(ReadAhead::Tree), dir.path()).await;
+    let s = Setup { format, ..Setup::new(ReadAhead::Tree) };
+    let (e, _) = with_index(&s, dir.path()).await;
     let leaf_of = leaf_of_rows(&e).await;
     let of_table = leaves(&e).await;
     let mut rows = all_by_value(up);

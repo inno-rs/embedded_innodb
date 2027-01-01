@@ -38,7 +38,7 @@ use crate::{
     buf::pool::{BufferPool, ScanPages},
     data::data0types::DTuple,
     fil::fil0types::FILL_NULL,
-    innodb::innodb0types::{DbErr, PageId},
+    innodb::innodb0types::{DbErr, PageId, PageNo},
     mtr::mtr0env::EnvMtr,
     page::page0key::page_rec_prefix_to_dtuple,
     page::page0page::{
@@ -532,6 +532,7 @@ impl RowsAhead {
             sys: sys.clone(),
             table: table.clone(),
             index,
+            leaf: leaf.page_no,
             // A copy of the page is cheaper than one of each key.
             page: p.to_vec(),
             rec,
@@ -595,7 +596,9 @@ struct RowsRequest {
     sys: TrxSys,
     table: Arc<RowTable>,
     index: usize,
-    /// A copy of the leaf of the index, and the entry of the row `row` in it.
+    /// The leaf of the index, a copy of it, and the entry of the row `row` in
+    /// it.
+    leaf: PageNo,
     page: Vec<u8>,
     rec: usize,
     row: u32,
@@ -611,8 +614,8 @@ struct Found {
     leaves: Vec<(PageId, u32)>,
     /// The last row that it has gone through.
     row: u32,
-    /// The leaf of the index to go on with.
-    next: Option<PageId>,
+    /// Whether it has come to the end of the leaf of the index.
+    is_end: bool,
 }
 
 impl RowsRequest {
@@ -626,6 +629,7 @@ impl RowsRequest {
         #[cfg(test)]
         let mut pages = Vec::new();
         let mut started = 0;
+        let mut leaf = self.leaf;
         let mut copy;
         let (mut p, mut rec, mut row) = (&self.page[..], self.rec, self.row);
         let mut is_stopped = false;
@@ -643,9 +647,15 @@ impl RowsRequest {
             let last = stopped_at.map_or(row, |l| l.1 - 1);
             until.fetch_max(last, Ordering::Relaxed);
             is_stopped = stopped_at.is_some();
-            let Some(next) = found.next.filter(|_| !is_stopped) else { break };
-            let step = |io: &mut EnvMtr<'_>| btr_copy_leaf(io, index, next);
-            copy = self.sys.io().read_step(step).await?;
+            if is_stopped || !found.is_end {
+                break;
+            }
+            let Some((to, before)) = self.next(leaf, p).await? else { break };
+            let step =
+                |io: &mut EnvMtr<'_>| btr_copy_leaf(io, index, to, before);
+            let next = self.sys.io().read_step(step).await?;
+            let Some(next) = next else { break };
+            (leaf, copy) = next;
             p = &copy;
             rec = if self.up {
                 page_get_infimum_rec(p)
@@ -671,6 +681,29 @@ impl RowsRequest {
         Ok(())
     }
 
+    /// The leaf of the index that comes after `leaf`, whose frame is `p`, and
+    /// what [`btr_copy_leaf`] needs for it.
+    ///
+    /// The link to the left isn't good enough: in the prefix format, a split
+    /// doesn't change it in the page to its right, so it can lead too far by
+    /// any number of leaves.
+    async fn next(
+        &self,
+        leaf: PageNo,
+        p: &[u8],
+    ) -> Result<Option<(PageNo, Option<PageNo>)>, DbErr> {
+        if self.up {
+            let next = btr_page_get_next(p);
+            return Ok((next != FILL_NULL).then_some((next, None)));
+        }
+        let index = &self.table.indexes[self.index].def;
+        let Some(key) = key_of(p, index, false) else { return Ok(None) };
+        let step =
+            |io: &mut EnvMtr<'_>| btr_leaves_from(io, index, &key, false, 1);
+        let leaves = self.sys.io().read_step(step).await?;
+        Ok(leaves.first().map(|&to| (to, Some(leaf))))
+    }
+
     /// The leaves for the entries of the page `p` behind `rec`, the one of
     /// `row`.
     async fn find(
@@ -684,7 +717,7 @@ impl RowsRequest {
         let clust = &table.clust().def;
         let Task { scan, until, .. } = &*self.task.0;
         let before = until.load(Ordering::Relaxed);
-        let mut found = Found { leaves: Vec::new(), row, next: None };
+        let mut found = Found { leaves: Vec::new(), row, is_end: false };
         // A damaged page could have a circle.
         for _ in 0..=page_get_n_recs(p) {
             // Without the scan, nobody needs the rows.
@@ -697,10 +730,7 @@ impl RowsRequest {
                 page_rec_get_prev(p, rec)?
             };
             if !page_rec_is_user_rec(rec) {
-                let page =
-                    PageId { space_id: index.def.space, page_no: FILL_NULL };
-                found.next = Some(next_leaf(p, page, self.up))
-                    .filter(|next| next.page_no != FILL_NULL);
+                found.is_end = true;
                 break;
             }
             let entry = RecCopy::from_buf(p, rec, &index.def)?;
