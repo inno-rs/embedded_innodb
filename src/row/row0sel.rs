@@ -92,9 +92,11 @@ pub const FETCH_CACHE_SIZE: usize = 16;
 /// How many leaves a search passes over before others get their turn.
 pub(crate) const LEAVES_PER_TURN: u32 = 32;
 /// The most memory that a row leaves in the row cache for the next one, because
-/// a cursor can stay open for long. A longer row costs more than an allocation
-/// anyway.
-const KEPT_MAX: usize = 1024;
+/// a cursor can stay open for long. With the row that a search has replaced,
+/// this is at most 34 KB for each cursor. Without it, a row of 1 KB would need
+/// two allocations, more than a tenth of the instructions of a scan. For a
+/// longer row it is less.
+const KEPT_MAX: usize = 2048;
 
 /// `ib_srch_mode_t` (the values are the `PAGE_CUR_*` modes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
