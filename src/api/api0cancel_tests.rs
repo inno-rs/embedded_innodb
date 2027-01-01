@@ -876,7 +876,7 @@ async fn a_statement_that_waits_for_purge() {
         let len = &srv.trx_sys.shared.rseg_history_len;
         let relaxed = std::sync::atomic::Ordering::Relaxed;
         let was = len.swap(3_600_000, relaxed);
-        srv.trx_sys.compute_dml_needed_delay();
+        srv.trx_sys.compute_dml_needed_delay(0);
         len.store(was, relaxed);
         let d = Duration::from_micros(srv.trx_sys.dml_needed_delay());
         assert_eq!(d.as_secs() / 3600, 9);
