@@ -10,6 +10,58 @@ numbers can't be compared with these.
 
 ---
 
+## 2027-01-01 — Huge pages for the frames, and the lock of the LRU list (#901)
+
+**What was measured:** two changes of the buffer pool ([issue #901](https://github.com/inno-rs/inno-rs/issues/901)). The [frames in huge pages](../concepts/buffer-pool.md#the-memory-of-the-frames)
+ran with `ib_perf1` and YCSB C. The [lock of the LRU list](../architecture/buf-design.md#why-one-case-got-slower), for which a thread now tries for 20 µs before it sleeps, ran in cases that were
+missing so far: YCSB A, and single reads from a real disk.
+**Commit:** e6768507 with small pages, and the same with the change for huge pages on top. f03e181c is without the new lock, and e6768507 has it.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files in memory (`/tmp`), and on an NVMe disk with ext4 for the reads from the disk. Nothing else was measured or built.
+The load average, which includes these runs, was at most 12 in the first part.
+**Build:** `--profile release-lto`, each version in a folder of its own.
+**Method:** in each round all cases in random order, and in each case the versions in random order. One thread ran on one CPU, 8 and 32 threads on 32 cores. All values are medians. The
+differences are the medians of those within a round, with the lowest and the highest.
+
+### Huge pages
+
+Eight rounds. `ib_perf1` had 640 000 rows and a pool of 512 MB. YCSB C had 200 000 rows, uniform keys and a pool of 1 GB. Rows or reads per second:
+
+|Work|Threads|Small pages|Huge pages|Difference|
+|---|---:|---:|---:|---:|
+| YCSB C | 1 | 158 806 | 162 676 | +2.2 % (+1.0 to +5.5) |
+| YCSB C | 8 | 1 120 116 | 1 144 358 | +1.7 % (+0.9 to +3.1) |
+| YCSB C | 32 | 3 031 380 | 3 114 162 | +2.8 % (0.0 to +3.5) |
+| insert | 1 | 500 601 | 497 422 | -0.4 % (-2.5 to +1.6) |
+| insert | 8 | 962 027 | 956 654 | -1.0 % (-4.3 to +2.3) |
+| insert | 32 | 881 049 | 874 248 | -1.0 % (-2.0 to +1.8) |
+| copy | 1 | 364 409 | 366 816 | +0.7 % (-0.8 to +2.1) |
+| copy | 8 | 899 373 | 904 734 | +0.6 % (-1.0 to +2.5) |
+| copy | 32 | 791 331 | 778 762 | -1.5 % (-2.2 to +0.2) |
+| join | 1 | 1 229 655 | 1 327 619 | +8.2 % (+6.5 to +9.1) |
+
+- **Only the join with one thread** is clearly faster. All other differences are smaller than the [5 %](#2026-12-31--how-exact-a-comparison-of-two-programs-is-901) that the place of the
+  code can make, although the reads were never slower in any round.
+- **The join with 8 and 32 threads** isn't in the table. It ends in less than a tenth of a second, and the differences went from -18 to +51 %.
+- **The change is there for the start**: with a pool of 1 GB it takes 0.18 s instead of 1.08 s.
+
+### The lock of the LRU list
+
+Four rounds with 32 threads. YCSB A had 200 000 rows and zipfian keys. The reads from the disk took 600 000 random rows from a table with 2 500 000 rows and 2.8 GB, with `O_DIRECT` and a pool of 256 MB.
+Operations per second, with the lowest and the highest:
+
+|Case|Pool|Without the new lock|With it|With huge pages, too|
+|---|---:|---:|---:|---:|
+| YCSB A | 1 GB | 158 132 (156 017 to 158 946) | 157 686 (157 297 to 158 997) | 158 684 (157 965 to 159 166) |
+| YCSB A | 128 MB | 147 379 (145 315 to 148 689) | 148 220 (148 108 to 149 099) | 148 490 (148 126 to 149 558) |
+| reads from the disk | 256 MB | 95 108 (94 962 to 99 800) | 96 549 (96 025 to 99 110) | 98 765 (96 890 to 101 909) |
+
+- **It changes nothing in these cases.** It had doubled the reads of YCSB C with 32 threads and a pool of 128 MB, from 154 100 to 307 800 per second. There, a page that is missing comes
+  from memory at once, so the threads meet at the lock all the time. A disk takes much longer for each page, and YCSB A is held up by something else.
+
+**Not measured:** a real disk with another pool size or other numbers of threads, YCSB A with data on the disk, and huge pages with a pool much larger than 1 GB.
+
+---
+
 ## 2026-12-31 — How exact a comparison of two programs is (#901)
 
 **What was measured:** how much `ib_perf1` changes if only the place of the machine code changes, and not the code
