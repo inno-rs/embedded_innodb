@@ -2174,15 +2174,20 @@ fn a_merge_loses_its_reader(
     let new_rt = || tokio::runtime::Runtime::new().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let io = FsyncCounter::default();
-    let start = async || {
+    let start = async |level| {
         let mut cfg = config_in(dir.path());
+        cfg.set_int("force_recovery", level).unwrap();
         cfg.set_int("buffer_pool_size", 5 << 20).unwrap();
         let (format, io) = (Some("Barracuda"), io.backend());
         Engine::startup_with_backend(cfg, format, None, io).await.unwrap()
     };
     let first = new_rt();
     let (e, reader) = first.block_on(async {
-        let e = start().await;
+        // Level 2 merges nothing in the background, which could empty the insert
+        // buffer. A new database ignores it.
+        let e = start(0).await;
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+        let e = start(2).await;
         e.cfg_set("file_per_table", CfgValue::Bool(true)).unwrap();
         e.database_create("db").await.unwrap();
         let trx = begin(&e).await;
@@ -2213,12 +2218,12 @@ fn a_merge_loses_its_reader(
         trx.commit().await.unwrap();
         e.shutdown(ShutdownMode::NoIbufmergePurge).await.unwrap();
 
-        let e = start().await;
+        let e = start(2).await;
         let srv = e.srv().unwrap().clone();
         assert!(!srv.ibuf.data().empty);
         e.open_table("db/t", None).await.unwrap();
         io.hold(Some("read ibdata1"));
-        // The merge in the background may have read the insert buffer.
+        // No page of the insert buffer may be in the pool.
         let pool = &srv.stack.pool;
         srv.log.make_checkpoint_at(pool, None, true).await.unwrap();
         pool.ensure_free(usize::MAX).await.unwrap();
@@ -2256,7 +2261,7 @@ fn a_merge_loses_its_reader(
             assert_eq!(code, DbErr::Error);
         }
         drop(e);
-        let e = tokio::time::timeout(limit, start()).await.unwrap();
+        let e = tokio::time::timeout(limit, start(0)).await.unwrap();
         let (n, r) = read_by_v(&e).await;
         assert_eq!((n, r.unwrap_err().code()), (N, DbErr::EndOfIndex));
         e.shutdown(ShutdownMode::Normal).await.unwrap();
