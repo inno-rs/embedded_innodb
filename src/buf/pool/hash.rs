@@ -6,7 +6,7 @@
 //! meta:    [FrameMeta; N]  (fix count, LSNs, flags, LRU clock) (PoolCore)
 //! hash:    [CachePadded<RwLock<HashMap<PageId, DescId>>>; S]
 //! hints:   [DescId; 2N..4N]  where a page probably is (4.2)
-//! evictor: MidpointLru { Mutex<Lru> } or Clock
+//! evictor: MidpointLru { SpinMutex<Lru> } or Clock
 //! free:    Mutex<Vec<DescId>>                                 (PoolBase)
 //! ```
 //!
