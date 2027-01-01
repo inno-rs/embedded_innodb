@@ -1038,64 +1038,180 @@ fn release_removes_exactly_the_trx_locks_and_grants() {
     drop(wc);
 }
 
-/// The short release of a single table lock leaves behind what the ordinary
-/// one does, whoever is in the queue. It is used exactly if the lock is
-/// granted and nobody behind it waits.
+/// As 1.0.6 does it (`lock_release_off_kernel`): one lock after the other goes,
+/// and the transaction stays until the last one is gone.
+fn release_step_by_step(st: &mut LockState, trx_id: TrxId) {
+    while let Some(&id) = st.trx(trx_id).locks.last() {
+        let is_rec = st.lock(id).is_rec();
+        if st.lock(id).is_wait() {
+            st.reset_lock_and_trx_wait(id);
+        }
+        if is_rec {
+            st.rec_dequeue_from_page(id);
+        } else {
+            st.table_dequeue(id);
+        }
+    }
+    let entry = st.trxs.remove(&trx_id).unwrap();
+    if let Some(notify) = &entry.notify {
+        notify.notify_one();
+    }
+}
+
+/// A release leaves behind what the one of 1.0.6 does, and grants the same
+/// locks, whatever the transaction has and whoever else is in the queues.
 #[test]
-fn a_single_table_lock_is_released_in_one_step() {
-    const MODES: [LockMode; 4] =
+fn a_release_is_that_of_1_0_6() {
+    const TABLE_MODES: [LockMode; 4] =
         [LockMode::IS, LockMode::IX, LockMode::S, LockMode::X];
     let mut rng = ChaCha8Rng::seed_from_u64(901);
-    let mut n_short = 0;
+    let (mut n_granted, mut n_waited, mut n_many) = (0, 0, 0);
     for _ in 0..20_000 {
-        let script: Vec<_> = (1..=rng.random_range(1..=5))
-            .map(|id| {
-                (id, MODES[rng.random_range(0..4)], rng.random_bool(0.2))
+        let n_trxs = rng.random_range(1..=5);
+        let script: Vec<_> = (0..rng.random_range(1..=12))
+            .map(|_| {
+                let id = rng.random_range(1..=n_trxs);
+                let place: u64 = rng.random_range(0..4);
+                (id, place, TABLE_MODES[rng.random_range(0..4)])
             })
             .collect();
         let build = || {
             let mut st = LockState::default();
-            for &(id, mode, has_second) in &script {
+            for &(id, place, mode) in &script {
                 let id = st.ensure_trx(&trx(id));
-                if st.lock_table(id, TABLE, mode) == Ok(Req::Granted)
-                    && has_second
-                {
-                    st.lock_table(id, 2, LockMode::IS).unwrap();
+                // Who waits can't ask for anything else.
+                if st.trx(id).lock_wait {
+                    continue;
                 }
+                // The victim of a deadlock keeps what it has.
+                let _ = match place {
+                    0 | 1 => st.lock_table(id, TABLE + place, mode),
+                    _ => {
+                        let m = if mode == LockMode::S { S } else { X };
+                        let page = page(place as u32);
+                        let heap_no = 2 + mode as usize % 2;
+                        st.rec_lock(false, m, page, heap_no, IDX, id)
+                    }
+                };
             }
             st
         };
         let of_all = |st: &LockState| {
-            let queue = |t| -> Vec<_> {
-                st.table_locks(t).iter().map(|l| st.lock(*l).info()).collect()
-            };
+            st.validate(true).unwrap();
+            let mut locks: Vec<_> =
+                st.locks.values().map(Lock::info).collect();
+            locks.sort_by_key(|l| l.id);
             let mut trxs: Vec<_> = (st.trxs.iter())
                 .map(|(id, t)| {
                     (id.0, t.locks.clone(), t.wait_lock, t.lock_wait)
                 })
                 .collect();
             trxs.sort();
-            (queue(TABLE), queue(2), st.locks.len(), st.tables.len(), trxs)
+            (locks, st.rec_hash.len(), trxs)
         };
-        let id = TrxId(rng.random_range(1..=script.len() as u64));
-        let (mut short, mut long) = (build(), build());
-        let before = of_all(&short);
-        let is_single = short.trx(id).locks.len() == 1;
-        let place = before.0.iter().position(|l| l.trx_id == id).unwrap();
-        let expected = is_single
-            && !before.0[place].is_waiting()
-            && !before.0[place + 1..].iter().any(LockInfo::is_waiting);
-        assert_eq!(short.release_only_table_lock(id), expected, "{script:?}");
-        if expected {
-            n_short += 1;
-        } else {
-            assert_eq!(of_all(&short), before);
-            short.release(id);
-        }
-        long.release_each(id);
-        assert_eq!(of_all(&short), of_all(&long), "{script:?}");
+        let id = TrxId(script[0].0);
+        let (mut st, mut expected) = (build(), build());
+        let n_waits =
+            |st: &LockState| st.trxs.values().filter(|t| t.lock_wait).count();
+        let waits = st.trx(id).lock_wait as usize;
+        let before = n_waits(&st);
+        n_waited += waits;
+        let mut gone = Gone::new();
+        n_many += (st.trx(id).locks.len() > gone.locks.capacity()) as usize;
+        st.release(id, &mut gone);
+        release_step_by_step(&mut expected, id);
+        assert_eq!(of_all(&st), of_all(&expected), "{script:?}");
+        n_granted += (n_waits(&st) + waits < before) as usize;
     }
-    assert!((4_000..16_000).contains(&n_short), "{n_short}");
+    let n = (n_granted, n_waited, n_many);
+    assert!(n_granted > 1_000 && n_waited > 1_000 && n_many > 100, "{n:?}");
+}
+
+/// A transaction is released while it waits, and after the request it has
+/// inherited another lock on the page. The blocker of the request is gone, but
+/// nobody has looked at the queue since.
+#[test]
+fn a_release_grants_nothing_to_itself() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    granted(rec(&sys, &a, X, 4));
+    let w = waiting(rec(&sys, &b, X, 4));
+    {
+        let mut st = sys.shared.state.lock();
+        st.rec_add_to_queue(X | LOCK_GAP, p(), 5, IDX, b.id());
+        let of_a = st.trx(a.id()).locks[0];
+        st.lock_mut(of_a).reset_nth_bit(4);
+    }
+    sys.release(b.id());
+    assert!(sys.trx_locks(b.id()).is_empty());
+    valid(&sys);
+    sys.release(a.id());
+    assert_eq!((sys.n_locks(), sys.n_trxs()), (0, 0));
+    drop(w);
+}
+
+/// The wait of a transaction that has ended doesn't get hold of another one
+/// with the same id.
+#[tokio::test]
+async fn an_old_wait_ends_if_its_transaction_has() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    granted(rec(&sys, &a, X, 4));
+    let w = waiting(rec(&sys, &b, X, 4));
+    sys.release(b.id());
+    granted(rec(&sys, &trx(2), X, 5));
+    w.wait().await.unwrap();
+    assert_eq!(sys.trx_locks(b.id()).len(), 1);
+    valid(&sys);
+}
+
+/// The entries of tables without a lock stay, but not more than
+/// [`KEPT_TABLES`] of them, also if one transaction had all the locks.
+#[test]
+fn not_too_many_tables_without_a_lock_stay() {
+    let mut st = LockState::default();
+    let n = KEPT_TABLES as u64 + 10;
+    for id in [1, 2] {
+        let id = st.ensure_trx(&trx(id));
+        for table in 1..=n {
+            st.lock_table(id, table, LockMode::IX).unwrap();
+        }
+        assert_eq!(st.tables.len(), n as usize);
+        st.validate(true).unwrap();
+        st.release(id, &mut Gone::new());
+        assert!(st.tables.len() <= KEPT_TABLES);
+        st.validate(true).unwrap();
+    }
+}
+
+/// However many tables are dropped or truncated, a table that is still in use
+/// keeps its entry between two transactions, also if it is first used after
+/// many have gone. It goes only once for each [`KEPT_TABLES`] others.
+#[test]
+fn dropped_tables_leave_room_for_the_entries_of_others() {
+    let sys = sys();
+    let n = 3 * KEPT_TABLES as u64;
+    let mut n_lost = 0;
+    for i in 1..=n {
+        let (user, ddl, old) = (trx(3 * i), trx(3 * i + 1), 2 + i);
+        let used = if i <= n / 2 { 1 } else { 2 };
+        granted(sys.lock_table(0, &ddl, old, LockMode::IX));
+        if i % 2 == 0 {
+            // A truncate: the lock on the old number goes later.
+            assert!(sys.remove_all_on_table(old, false));
+            sys.release(ddl.id());
+        } else {
+            sys.release(ddl.id());
+            assert!(sys.remove_all_on_table(old, true));
+        }
+        granted(sys.lock_table(0, &user, used, LockMode::IX));
+        sys.release(user.id());
+        let st = sys.shared.state.lock();
+        n_lost += !st.tables.contains_key(&used) as u64;
+        assert!(st.tables.len() <= KEPT_TABLES);
+    }
+    valid(&sys);
+    assert!(n_lost <= 3, "{n_lost}");
 }
 
 /// Regression: txn_locks kept a trx's old wait edge after the grant, so

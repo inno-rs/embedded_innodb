@@ -843,7 +843,7 @@ pub(crate) fn row_try_change(
     // either.
     let heap_no = page_rec_get_heap_no(p, rec);
     if old.trx_id != trx_id.0 && env.sys.trx_is_active(old.trx_id)
-        || !env.sys.lock_sys().may_modify(trx_id, id, page, heap_no)
+        || !env.sys.lock_sys().may_modify(&trx_handle(trx), id, page, heap_no)
     {
         return None;
     }

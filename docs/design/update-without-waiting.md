@@ -100,6 +100,46 @@ A search with a lock on its row, and every change, need an intention lock on the
 - Afterwards they check the table once more. Between the first check and the lock, somebody can have dropped or truncated it. A lock that is
   left on the old number of the table does no harm, and the ordinary way leaves it as well.
 
+## The mutex of the lock table
+
+All locks are behind one mutex (`LockSys`). If threads only change tables of their own, they still meet there. An update or a delete in a
+transaction of its own needs it four times: for the lock on the table, for the lock of the search on the record, for the check before the
+change (step 6), and for the release. The counts here are from a build that measures, for an update, on a machine with 32 cores that also did
+other work, as the median of three rounds.
+
+**What takes the time.** With eight threads, the same work with the mutex took about six times as long as with one. Memory isn't the reason:
+to allocate the bitmap of a lock took as long with one thread as with eight. The hash tables are. The first look at one of them in a visit grew from about 50 ns to 270 ns or more,
+because another thread has just changed it, and its cache lines are at another core. So the number of different cache lines
+matters, and not how often the same one is read. Five things follow from that:
+
+- The state has cache lines of its own. Before, it began in the line of the mutex itself, which all waiting threads read again and again.
+- A release takes the transaction out of its table first, and then goes through the list of its locks. It no longer looks up the
+  transaction for each of them.
+- What a release has removed is freed without the mutex (`Gone`), at least for the first four locks.
+- The entry of a table stays when its last lock goes, because the next transaction needs it again. When more than 1,024 tables
+  (`KEPT_TABLES`) have no lock, all their entries go at once. Otherwise dropped tables, and the old numbers of truncated ones, would fill the room for ever.
+- The check before the change asks `TableLocks` for the lock on the table. So with the mutex it only reads the locks on the page.
+
+| Update, per transaction, 8 threads | Mutex held | Waits for it |
+|---|---|---|
+| Before | 5.7 µs | 14.0 µs |
+| Only the cache lines of its own | 4.3 µs | 10.0 µs |
+| All five | 3.5 µs | 7.7 µs |
+
+**Possible next step: no check before the change.** The search has just got the X lock on the same record, so the cursor could remember
+that: the transaction, the page, the number of the record in the heap, and the modify clock of the page. Step 3 compares the clock anyway. Then
+the check wouldn't need the mutex. But what the cursor remembers becomes wrong in several ways: the transaction ends, it unlocks a record, perhaps
+through another cursor, or `TRUNCATE` or `DROP` removes its locks. A counter in the transaction that the lock table changes with each removal could
+cover the last two. Each move of locks to another record or page would also have to change the clock, and that isn't checked yet.
+The guess before the changes above was 5 to 10 % more updates with eight threads. Now the check holds the mutex for 0.5 µs of the 3.5, so it is less. That isn't
+worth the risk for now.
+
+**Possible next step: more than one mutex.** The locks could be split by page and by table, each part with a mutex of its own. Threads
+with tables of their own would then hardly meet. But the search for a deadlock follows the locks from one transaction to the next, through all
+parts, so it would need all of them at once, and so would moving locks between pages when a page is split or merged. And it only helps
+with this mutex: before the changes above, a transaction with eight threads waited 12.5 µs for the lock table, 9.6 µs for the list of the transactions and
+3.8 µs for the log.
+
 ## How it is tested
 
 - For each latch, mutex and reservation of the first half, a test makes just this one fail, for an update and for a delete. The result is

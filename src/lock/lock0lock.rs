@@ -387,6 +387,20 @@ impl LockInfo {
     }
 }
 
+/// What a release has removed. It is dropped without the mutex.
+struct Gone {
+    trx: Option<TrxEntry>,
+    /// The locks, each with its queue if that was the last one in it.
+    locks: Vec<(Lock, Vec<LockId>)>,
+}
+
+impl Gone {
+    /// With room for the locks of a short transaction.
+    fn new() -> Self {
+        Gone { trx: None, locks: Vec::with_capacity(4) }
+    }
+}
+
 /// Per-transaction lock state.
 struct TrxEntry {
     trx: TrxHandle,
@@ -407,8 +421,9 @@ struct TrxEntry {
     /// Number of lock waits started so far; a [`LockWait`] only acts on
     /// the wait it was created for.
     wait_seq: u64,
-    /// Wait slot: the suspended future parks here.
-    notify: Arc<Notify>,
+    /// Wait slot: the suspended future parks here. Most transactions never
+    /// wait, so the first wait makes it.
+    notify: Option<Arc<Notify>>,
 }
 
 /// Outcome of a lock request inside the lock mutex.
@@ -419,12 +434,26 @@ enum Req {
     Wait(u64),
 }
 
+/// How many tables can have an entry in [`LockState::tables`] without a lock.
+const KEPT_TABLES: usize = 1024;
+
 /// The lock tables. Every method expects the caller to hold the mutex.
+///
+/// It has cache lines of its own: the threads that wait for the mutex read its
+/// state again and again, and so they would take the line with the first fields
+/// from the thread that has it.
 #[derive(Default)]
+#[repr(align(128))]
 struct LockState {
     locks: IdMap<LockId, Lock>,
     rec_hash: IdMap<PageId, Vec<LockId>>,
+    /// A table stays when its last lock goes, because the next transaction that
+    /// uses it needs the entry again. When there are more than [`KEPT_TABLES`]
+    /// without a lock, all of them go: most may be dropped or truncated ones,
+    /// which nobody uses again.
     tables: IdMap<u64, Vec<LockId>>,
+    /// How many of `tables` have no lock.
+    n_idle_tables: usize,
     trxs: IdMap<TrxId, TrxEntry>,
     next_lock_id: u64,
     /// How many requests wait for a lock on a table.
@@ -464,7 +493,7 @@ impl LockState {
             victim: false,
             deadlock_mark: false,
             wait_seq: 0,
-            notify: Arc::new(Notify::new()),
+            notify: None,
         });
         id
     }
@@ -537,7 +566,9 @@ impl LockState {
     fn end_lock_wait(&mut self, trx_id: TrxId) {
         let entry = self.trx_mut(trx_id);
         entry.lock_wait = false;
-        entry.notify.notify_one();
+        if let Some(notify) = &entry.notify {
+            notify.notify_one();
+        }
     }
 
     // ---------------------------------------------------------------
@@ -887,6 +918,7 @@ impl LockState {
         }
         entry.victim = false;
         entry.wait_seq += 1;
+        entry.notify.get_or_insert_with(|| Arc::new(Notify::new()));
         trace!(trx = %trx_id, "lock wait");
         Ok(Req::Wait(entry.wait_seq))
     }
@@ -921,15 +953,42 @@ impl LockState {
     /// Removes a record lock struct from the page queue, the trx list
     /// and the lock table.
     fn rec_discard(&mut self, id: LockId) {
-        let lock = self.locks.remove(&id).expect("lock id is live");
-        let page_id = lock.page_id();
-        let queue = self.rec_hash.get_mut(&page_id).expect("page has locks");
-        let pos = queue.iter().position(|l| *l == id).expect("lock in queue");
-        queue.remove(pos);
-        if queue.is_empty() {
-            self.rec_hash.remove(&page_id);
-        }
+        let (lock, _) = self.unqueue(id);
         self.remove_from_trx_list(lock.trx_id, id);
+    }
+
+    /// Removes a lock from its queue and the lock table, but not from the list
+    /// of its transaction. Returns it, and its queue if that is gone, too.
+    fn unqueue(&mut self, id: LockId) -> (Lock, Vec<LockId>) {
+        let take_out = |queue: &mut Vec<LockId>| {
+            let pos = queue.iter().position(|l| *l == id);
+            queue.remove(pos.expect("lock in queue"));
+            queue.is_empty()
+        };
+        let lock = self.locks.remove(&id).expect("lock id is live");
+        let mut rest = Vec::new();
+        match &lock.kind {
+            LockKind::Rec { page_id, .. } => {
+                let Entry::Occupied(mut q) = self.rec_hash.entry(*page_id)
+                else {
+                    unreachable!("page has locks");
+                };
+                if take_out(q.get_mut()) {
+                    rest = q.remove();
+                }
+            }
+            LockKind::Table { table_id } => {
+                let queue = self.tables.get_mut(table_id);
+                if take_out(queue.expect("table has locks")) {
+                    self.n_idle_tables += 1;
+                }
+                if self.n_idle_tables > KEPT_TABLES {
+                    self.tables.retain(|_, queue| !queue.is_empty());
+                    self.n_idle_tables = 0;
+                }
+            }
+        }
+        (lock, rest)
     }
 
     /// `lock_rec_dequeue_from_page`: removes the lock struct (all of its
@@ -942,12 +1001,15 @@ impl LockState {
     }
 
     fn grant_waiters_on_page(&mut self, page_id: PageId) {
-        let queue = self.page_locks(page_id).to_vec();
-        for id in queue {
-            if self.lock(id).is_wait() && !self.rec_has_to_wait_in_queue(id) {
+        for id in self.waiters(self.page_locks(page_id)) {
+            if !self.rec_has_to_wait_in_queue(id) {
                 self.grant(id);
             }
         }
+    }
+
+    fn waiters(&self, queue: &[LockId]) -> Vec<LockId> {
+        queue.iter().copied().filter(|l| self.lock(*l).is_wait()).collect()
     }
 
     /// `lock_rec_free_all_from_discard_page`.
@@ -1184,7 +1246,15 @@ impl LockState {
         };
         self.locks.insert(id, lock);
         self.trx_mut(trx_id).locks.push(id);
-        self.tables.entry(table_id).or_default().push(id);
+        let queue = match self.tables.entry(table_id) {
+            Entry::Occupied(queue) => {
+                let queue = queue.into_mut();
+                self.n_idle_tables -= queue.is_empty() as usize;
+                queue
+            }
+            Entry::Vacant(table) => table.insert(Vec::new()),
+        };
+        queue.push(id);
         if type_mode & LOCK_WAIT != 0 {
             self.set_lock_and_trx_wait(id, trx_id);
         }
@@ -1208,20 +1278,11 @@ impl LockState {
 
     /// `lock_table_remove_low`.
     fn table_remove_low(&mut self, id: LockId) {
-        let lock = self.locks.remove(&id).expect("lock id is live");
-        let LockKind::Table { table_id } = lock.kind else {
-            unreachable!("not a table lock");
-        };
+        let (lock, _) = self.unqueue(id);
         if !lock.is_wait()
             && let Some(noted) = self.trx(lock.trx_id).trx.table_locks()
         {
-            noted.remove(table_id, lock.mode());
-        }
-        let queue = self.tables.get_mut(&table_id).expect("table has locks");
-        let pos = queue.iter().position(|l| *l == id).expect("lock in queue");
-        queue.remove(pos);
-        if queue.is_empty() {
-            self.tables.remove(&table_id);
+            noted.remove(lock.table_id(), lock.mode());
         }
         self.remove_from_trx_list(lock.trx_id, id);
     }
@@ -1271,13 +1332,16 @@ impl LockState {
     /// requests behind it that are no longer blocked, in queue order.
     fn table_dequeue(&mut self, id: LockId) {
         let table_id = self.lock(id).table_id();
-        let queue = self.table_locks(table_id);
-        let pos = queue.iter().position(|l| *l == id).expect("lock in queue");
-        let behind = queue[pos + 1..].to_vec();
         self.table_remove_low(id);
-        for id in behind {
-            if self.lock(id).is_wait() && !self.table_has_to_wait_in_queue(id)
-            {
+        self.grant_waiters_on_table(table_id);
+    }
+
+    fn grant_waiters_on_table(&mut self, table_id: u64) {
+        if self.n_table_waits == 0 {
+            return;
+        }
+        for id in self.waiters(self.table_locks(table_id)) {
+            if !self.table_has_to_wait_in_queue(id) {
                 self.grant(id);
             }
         }
@@ -1512,65 +1576,38 @@ impl LockState {
     // ---------------------------------------------------------------
 
     /// `lock_release_off_kernel`: releases all locks of the transaction,
-    /// newest first, granting waiters as their blockers go away.
-    fn release(&mut self, trx_id: TrxId) {
-        if !self.release_only_table_lock(trx_id) {
-            self.release_each(trx_id);
-        }
-    }
-
-    /// [`Self::release`] of a transaction whose only lock is on a table, if
-    /// nobody behind that waits. So there is nobody to grant anything.
-    /// `false`: it isn't so, and nothing is released.
-    ///
-    /// A transaction that has only inserted has just its IX lock. 1.0.6 needs
-    /// no such case, because there a lock is in two linked lists.
-    fn release_only_table_lock(&mut self, trx_id: TrxId) -> bool {
-        let Entry::Occupied(trx) = self.trxs.entry(trx_id) else {
-            return true;
-        };
-        if let Some(noted) = trx.get().trx.table_locks() {
+    /// newest first, granting waiters as their blockers go away. The caller
+    /// drops `gone` when it has no mutex any more.
+    fn release(&mut self, trx_id: TrxId, gone: &mut Gone) {
+        // First, so the transaction is looked up only once.
+        let Some(entry) = self.trxs.remove(&trx_id) else { return };
+        if let Some(noted) = entry.trx.table_locks() {
             noted.clear();
         }
-        let &[id] = trx.get().locks.as_slice() else { return false };
-        let lock = &self.locks[&id];
-        let LockKind::Table { table_id } = lock.kind else { return false };
-        if lock.is_wait() || trx.get().lock_wait {
-            return false;
-        }
-        let Entry::Occupied(mut queue) = self.tables.entry(table_id) else {
-            unreachable!("table has locks");
-        };
-        let mut behind = queue.get().iter().rev().take_while(|l| **l != id);
-        if behind.any(|l| self.locks[l].is_wait()) {
-            return false;
-        }
-        match queue.get().len() {
-            1 => drop(queue.remove()),
-            _ => queue.get_mut().retain(|l| *l != id),
-        }
-        self.locks.remove(&id);
-        trx.remove();
-        true
-    }
-
-    fn release_each(&mut self, trx_id: TrxId) {
-        while let Some(&id) = self.trx(trx_id).locks.last() {
-            let lock = self.lock(id);
-            let is_rec = lock.is_rec();
-            if lock.is_wait() {
-                self.reset_lock_and_trx_wait(id);
-            }
-            if is_rec {
-                self.rec_dequeue_from_page(id);
+        // A request that still waits goes first (a usage error, too): nobody
+        // can grant it any more. It needn't be the newest lock, because a
+        // transaction that waits can inherit others.
+        let waits = |id: &&LockId| entry.wait_lock == Some(**id);
+        let granted = entry.locks.iter().rev().filter(|id| !waits(id));
+        for id in entry.wait_lock.iter().chain(granted) {
+            let (lock, queue) = self.unqueue(*id);
+            if lock.is_rec() {
+                self.grant_waiters_on_page(lock.page_id());
             } else {
-                self.table_dequeue(id);
+                self.n_table_waits -= lock.is_wait() as usize;
+                self.grant_waiters_on_table(lock.table_id());
+            }
+            // More of them would need more memory now.
+            if gone.locks.len() < gone.locks.capacity() {
+                gone.locks.push((lock, queue));
             }
         }
-        let entry = self.trxs.remove(&trx_id).expect("trx has lock state");
         // Wake a waiter that is still parked (a usage error, but do not
         // leave it hanging).
-        entry.notify.notify_one();
+        if let Some(notify) = &entry.notify {
+            notify.notify_one();
+        }
+        gone.trx = Some(entry);
     }
 
     /// `lock_remove_all_on_table_for_trx`. For a dropped table
@@ -1682,10 +1719,12 @@ impl LockState {
                 }
             }
         }
+        let empty = self.tables.values().filter(|q| q.is_empty()).count();
+        if empty != self.n_idle_tables || empty > KEPT_TABLES {
+            let n = self.n_idle_tables;
+            return Err(format!("{empty} tables without a lock, not {n}"));
+        }
         for (table_id, queue) in &self.tables {
-            if queue.is_empty() {
-                return Err(format!("empty queue for table {table_id}"));
-            }
             for (i, id) in queue.iter().enumerate() {
                 seen += 1;
                 let lock = self.locks.get(id).ok_or("dangling table lock")?;
@@ -1955,7 +1994,11 @@ impl LockWait {
                 self.done = true;
                 return Ok(());
             };
-            let notify = entry.notify.clone();
+            let Some(notify) = entry.notify.clone() else {
+                // Another one with the same id, which has never waited.
+                self.done = true;
+                return Ok(());
+            };
             #[cfg(any(test, feature = "test-hooks"))]
             {
                 entry.suspended = true;
@@ -2264,15 +2307,16 @@ impl LockSys {
     /// as the caller has the page latched exclusively.
     pub(crate) fn may_modify(
         &self,
-        trx_id: TrxId,
+        trx: &TrxHandle,
         table_id: u64,
         page_id: PageId,
         heap_no: usize,
     ) -> bool {
+        let (trx_id, ix) = (trx.id(), LockMode::IX);
         let bits = LockMode::X.bits() | LOCK_REC_NOT_GAP;
+        let knows = self.knows_table_lock(trx, table_id, ix);
         let st = self.shared.state.lock();
-        st.trxs.contains_key(&trx_id)
-            && st.table_has(trx_id, table_id, LockMode::IX)
+        (knows || st.table_has(trx_id, table_id, ix))
             && (st.rec_has_expl(bits, page_id, heap_no, trx_id).is_some()
                 || st
                     .rec_other_has_conflicting(bits, page_id, heap_no, trx_id)
@@ -2723,7 +2767,8 @@ impl LockSys {
         if bug_is_planted(shuttle_tests::FORGOTTEN_LATE) {
             return shuttle_tests::release_and_forget_late(self, trx_id);
         }
-        self.shared.state.lock().release(trx_id);
+        let mut gone = Gone::new();
+        self.shared.state.lock().release(trx_id, &mut gone);
     }
 
     /// `lock_cancel_waiting_and_release` of the transaction's waiting
