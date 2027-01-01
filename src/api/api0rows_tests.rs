@@ -525,7 +525,11 @@ async fn rows_get_the_memory_of_others() {
     let e = start(dir.path()).await;
     create(&e, "db/t", false, 0).await;
     let trx = begin(&e).await;
-    let len = |a: u32| if a < 200 { (a % 7 * 20) as usize } else { 1500 };
+    let len = |a: u32| match a {
+        0..200 => (a % 7 * 20) as usize,
+        200..250 => 1500,
+        _ => 3000,
+    };
     for a in 0..300 {
         insert(&e, &trx, "db/t", (a, a, len(a))).await.unwrap();
     }
@@ -542,11 +546,15 @@ async fn rows_get_the_memory_of_others() {
                 r.buf = Vec::with_capacity(SIZE);
             }
         }
+        if a == 249 {
+            let mut left = pb.row_cache.left();
+            assert!(left.any(|r| r.memory_size() > 1500));
+        }
         assert_eq!(c.next().await.is_ok(), a < 299);
     }
     assert!(n > 40, "{n}");
     let cache = &mut c.live.as_mut().unwrap().pb.row_cache;
-    assert!(cache.left().all(|r| r.memory_size() <= 1024));
+    assert!(cache.left().all(|r| r.memory_size() <= 2048));
 }
 
 /// All cursors on a table share the counter of its descriptor. Searches and
