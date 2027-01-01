@@ -36,7 +36,8 @@ use crate::{
     mach::mach0data::mach_read_from_4,
     page::{
         page0page::{
-            page_get_data_size, page_get_infimum_rec, page_get_n_recs,
+            page_get_data_size, page_get_infimum_rec,
+            page_get_max_insert_size_after_reorganize, page_get_n_recs,
             page_rec_get_next,
         },
         page0types::{PageWrite, set},
@@ -4327,9 +4328,9 @@ fn id_at(rec: usize) -> std::ops::Range<usize> {
 
 const ID_BIT: u32 = 1 << 31;
 
-/// The second leaf of the clustered index of `db/t`: its number, the ids on it
-/// and the bytes of its records.
-async fn second_leaf(db: &Db) -> (PageId, Vec<u32>, usize) {
+/// The second leaf of the clustered index of `db/t`: its number, the ids on it,
+/// the bytes of its records, and how few of them are merged into the first leaf.
+async fn second_leaf(db: &Db) -> (PageId, Vec<u32>, usize, usize) {
     let srv = db.engine.srv().unwrap();
     let id = db.engine.table_get_id("db/t").await.unwrap();
     let table = srv.row_table(id.0).unwrap();
@@ -4342,6 +4343,9 @@ async fn second_leaf(db: &Db) -> (PageId, Vec<u32>, usize) {
     let p = io.page(page.space_id, page.page_no).await.unwrap();
     page.page_no = btr_page_get_next(p);
     assert_ne!(page.page_no, FILL_NULL);
+    let room = page_get_max_insert_size_after_reorganize(p, 1);
+    let limit = BTR_CUR_PAGE_COMPRESS_LIMIT
+        .min(room.saturating_sub(UNIV_PAGE_SIZE / 8));
     let p = io.page(page.space_id, page.page_no).await.unwrap();
     let mut ids = Vec::new();
     let mut rec = page_get_infimum_rec(p);
@@ -4351,7 +4355,7 @@ async fn second_leaf(db: &Db) -> (PageId, Vec<u32>, usize) {
     }
     let size = page_get_data_size(p);
     io.commit().await.unwrap();
-    (page, ids, size)
+    (page, ids, size, limit)
 }
 
 /// A split, or a merge by the purge, meets a damaged page: the first key of a
@@ -4369,11 +4373,11 @@ async fn a_damaged_page_in_a_tree_change(#[values(false, true)] merge: bool) {
     let db = Db::on_copy(setup.files.path(), 512).await;
     let mut want = deep();
     // The first leaf has room for a merge, and the others don't.
-    let (mut leaf, mut ids, mut size) = second_leaf(&db).await;
+    let (mut leaf, mut ids, mut size, limit) = second_leaf(&db).await;
     let mut view = None;
     while merge && view.is_none() {
         // The last row that can go without a merge keeps the purge waiting.
-        let last = size - size / ids.len() < BTR_CUR_PAGE_COMPRESS_LIMIT;
+        let last = size - size / ids.len() < limit;
         if last {
             let trx = db.begin().await;
             let mut c =

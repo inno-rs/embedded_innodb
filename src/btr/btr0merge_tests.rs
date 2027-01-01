@@ -13,13 +13,13 @@ use rstest::rstest;
 use crate::{
     btr::{
         btr0btr::{
-            btr_page_reorganize, btr_validate_index,
-            dict_index_build_node_ptr, frame_mut,
+            btr_page_get_next, btr_page_get_prev, btr_page_reorganize,
+            btr_validate_index, dict_index_build_node_ptr, frame_mut,
         },
         btr0btr_tests::tests::{
             SPACE, height, leaf_pages, new_prefix_tree, new_prefix_tree_of,
-            position, scan, tree_delete, tree_delete_in_steps, tree_insert,
-            tree_update, validate,
+            new_tree_of, position, scan, tree_delete, tree_delete_in_steps,
+            tree_insert, tree_update, validate,
         },
         btr0cur::{BtrCur, btr_cur_delete_on_leaf},
         btr0io::{BtrIo, MemBtr, PageLatch},
@@ -459,12 +459,45 @@ fn a_stored_position_outlives_its_page(#[values(false, true)] in_steps: bool) {
     block(io.commit()).unwrap();
 }
 
+/// Deletes `key`, and returns whether that tried to merge its leaf.
+fn delete(
+    io: &mut MemBtr,
+    index: &IndexDef,
+    key: u32,
+    in_steps: bool,
+) -> bool {
+    let mut cur = BtrCur::for_index(index);
+    assert!(position(io, index, key, BTR_MODIFY_LEAF, &mut cur));
+    let done = block(waiting(io, |io| {
+        btr_cur_delete_on_leaf(io, &mut cur, index, in_steps)
+    }));
+    block(io.commit()).unwrap();
+    if let Some(key) = cur.merge.take() {
+        block(btr_merge_in_steps(io, index, &key)).unwrap();
+        return true;
+    }
+    let done = done.unwrap();
+    if !done {
+        assert!(tree_delete(io, index, key).unwrap());
+    }
+    !done
+}
+
 /// Deletes rarely try a merge in vain, and still the tree doesn't keep many more
 /// leaves than its rows need.
 #[rstest]
-fn few_merges_are_tried_in_vain(#[values(false, true)] in_steps: bool) {
+#[case::plain(false, false)]
+#[case::prefixes(true, false)]
+#[case::in_steps(true, true)]
+fn few_merges_are_tried_in_vain(
+    #[case] prefixes: bool,
+    #[case] in_steps: bool,
+) {
     const ROWS: u32 = 6000;
-    let (mut io, index) = new_prefix_tree(false, 1024);
+    let (mut io, index) = match prefixes {
+        true => new_prefix_tree(false, 1024),
+        false => new_tree_of(true, 1024, 0),
+    };
     let io = &mut io;
     for k in 0..ROWS {
         tree_insert(io, &index, k, val(k, 60).as_deref()).unwrap();
@@ -474,20 +507,7 @@ fn few_merges_are_tried_in_vain(#[values(false, true)] in_steps: bool) {
     keys.shuffle(&mut ChaCha8Rng::seed_from_u64(1));
     let mut tries = 0;
     for (i, k) in (1..).zip(keys) {
-        let mut cur = BtrCur::for_index(&index);
-        assert!(position(io, &index, k, BTR_MODIFY_LEAF, &mut cur));
-        let done = waiting(io, |io| {
-            btr_cur_delete_on_leaf(io, &mut cur, &index, in_steps)
-        });
-        let done = block(done).unwrap();
-        block(io.commit()).unwrap();
-        if let Some(key) = cur.merge.take() {
-            tries += 1;
-            block(btr_merge_in_steps(io, &index, &key)).unwrap();
-        } else if !done {
-            tries += 1;
-            assert!(tree_delete(io, &index, k).unwrap());
-        }
+        tries += usize::from(delete(io, &index, k, in_steps));
         if i % (ROWS / 10) == 0 {
             // As many leaves as if each was half full, and a few more.
             let leaves = leaf_pages(io, &index).len();
@@ -763,4 +783,85 @@ fn planted_locks_at_old_places_are_found() {
     plant(None);
     let e = e.unwrap();
     assert!(e.contains("lock") || e.contains("waits"), "{e}");
+}
+
+/// In a queue, rows come at the end of a range and go at its start, next to the
+/// end of the range before. If a full page is split there, the next delete must
+/// not merge the two parts, or the insert after it splits them again.
+#[rstest]
+#[case::plain(false, false)]
+#[case::prefixes(true, false)]
+#[case::truncated(true, true)]
+fn a_merged_page_is_not_split_at_once(
+    #[case] prefixes: bool,
+    #[case] truncated: bool,
+) {
+    const RANGES: usize = 6;
+    const ROWS: u32 = 900;
+    let (mut io, index) = match prefixes {
+        true => new_prefix_tree_of(false, truncated, 1024),
+        false => new_tree_of(true, 1024, 0),
+    };
+    let io = &mut io;
+    let key = |range: usize, nth: u32| range as u32 * 1_000_000 + nth;
+    let n_recs = |io: &mut MemBtr, page_no| {
+        let n = page_get_n_recs(block(io.page(SPACE, page_no)).unwrap());
+        block(io.commit()).unwrap();
+        n
+    };
+    let insert = |io: &mut MemBtr, key| {
+        let mut cur = BtrCur::for_index(&index);
+        position(io, &index, key, BTR_SEARCH_LEAF, &mut cur);
+        block(io.commit()).unwrap();
+        let page_no = cur.page.page_no;
+        let before = n_recs(io, page_no);
+        tree_insert(io, &index, key, Some(b"0123")).unwrap();
+        (n_recs(io, page_no) != before + 1).then_some(page_no)
+    };
+    let mut ranges = [(0, 0); RANGES];
+    for (r, range) in ranges.iter_mut().enumerate() {
+        for _ in 0..ROWS {
+            insert(io, key(r, range.1));
+            range.1 += 1;
+        }
+    }
+    // When rows were merged into a page.
+    let mut merged = BTreeMap::new();
+    let (mut n_splits, mut n_merges, mut n_again) = (0, 0, 0);
+    let mut rng = ChaCha8Rng::seed_from_u64(1);
+    for i in 0..6000 {
+        let r = rng.random_range(0..RANGES);
+        if let Some(page_no) = insert(io, key(r, ranges[r].1)) {
+            n_splits += 1;
+            let at = merged.get(&page_no);
+            n_again += usize::from(at.is_some_and(|at| i - at < 50));
+        }
+        ranges[r].1 += 1;
+        let r = rng.random_range(0..RANGES);
+        if ranges[r].0 == ranges[r].1 {
+            continue;
+        }
+        let key = key(r, ranges[r].0);
+        let mut cur = BtrCur::for_index(&index);
+        assert!(position(io, &index, key, BTR_SEARCH_LEAF, &mut cur));
+        let p = block(io.page(SPACE, cur.page.page_no)).unwrap();
+        let near =
+            [btr_page_get_prev(p), cur.page.page_no, btr_page_get_next(p)];
+        block(io.commit()).unwrap();
+        let near = near
+            .into_iter()
+            .filter(|&no| no != crate::dict::dict0mem::FIL_NULL);
+        let near: Vec<_> = near.map(|no| (no, n_recs(io, no))).collect();
+        delete(io, &index, key, prefixes);
+        for (page_no, before) in near {
+            if n_recs(io, page_no) > before {
+                n_merges += 1;
+                merged.insert(page_no, i);
+            }
+        }
+        ranges[r].0 += 1;
+    }
+    validate(io, &index);
+    assert!(n_splits > 5 && n_merges > 0, "{n_splits} {n_merges}");
+    assert_eq!(n_again, 0, "of {n_splits}, {n_merges} merges");
 }
