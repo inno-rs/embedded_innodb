@@ -28,7 +28,8 @@ For each such undo record, purge:
 Physical removal goes through the normal B+tree delete paths, which may merge
 pages and must inherit gap locks to the next record.
 
-The background task is woken when 64 more logs are in the history. It also looks by itself
+The background task is woken when 64 more logs are in the history, and with `max_purge_lag` after
+each commit that adds one, because purge also computes the delay. It also looks by itself
 once a second, for the logs that are left, and because a commit may have to wait for a reader
 before it can be purged, and the end of that reader wakes nobody.
 
