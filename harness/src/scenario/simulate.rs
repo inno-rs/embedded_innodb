@@ -67,7 +67,7 @@ pub(super) fn simulate(
     mistake: Option<Plant>,
     say: fn(String),
 ) -> End {
-    test0machine::use_one_processor(seed);
+    test0machine::use_one_processor();
     std::thread::scope(|s| {
         let thread = std::thread::Builder::new().stack_size(64 << 20);
         let play = move || play_lives(steps, seed, mistake, say);
