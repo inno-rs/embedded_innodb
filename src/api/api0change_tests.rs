@@ -6,6 +6,7 @@ use std::time::Duration;
 use rstest::rstest;
 use tokio::{task::JoinHandle, time::timeout};
 
+#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 use super::{
     api0ahead_tests::{leaves, table},
     api0cur::LongValues,
@@ -16,6 +17,9 @@ use super::{
     },
     *,
 };
+#[cfg(target_os = "linux")]
+use crate::tests::test0missing::{once, stop_at_each_page};
+#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 use crate::{
     btr::btr0io::PageLatch,
     buf::pool::{BufferPool, GetMode, LatchMode},
@@ -24,10 +28,7 @@ use crate::{
     mtr::mtr0stop::Stop,
     page::page0page::{page_get_infimum_rec, page_rec_get_next},
     row::row0types::RecCopy,
-    tests::{
-        test0event::{ChangeLocksRow, ReadsLongValue, Recorder},
-        test0missing::{once, stop_at_each_page},
-    },
+    tests::test0event::{ChangeLocksRow, ReadsLongValue, Recorder},
 };
 
 /// A change of one column, or of the whole row.
@@ -329,6 +330,7 @@ async fn a_dirty_read_gets_no_other_value(
 
 /// The steps that read a long value stop once at each of its pages, and go on
 /// from there. If the value isn't whole, it is damaged.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_long_value_is_read_in_steps() {
     let dir = tempfile::tempdir().unwrap();
@@ -382,6 +384,7 @@ async fn a_long_value_is_read_in_steps() {
 /// row is rolled back meanwhile, and perhaps another transaction inserts it
 /// again, with a value of the same length. The read returns no byte of the first
 /// value.
+#[cfg(target_os = "linux")]
 #[rstest]
 #[tokio::test]
 async fn a_rollback_overtakes_a_dirty_read(
