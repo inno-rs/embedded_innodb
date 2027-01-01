@@ -65,7 +65,7 @@ pub unsafe extern "C" fn ib_cursor_open_table(
         let trx = unsafe { trx_of(ib_trx) };
         let (rt, engine) = current()?;
         open(ib_crsr, rt, trx, |rt, trx| {
-            block_on(rt, engine.open_table(name, trx))
+            block_on_if_it_waits(rt, engine.open_table(name, trx))
         })
     })
 }
@@ -82,7 +82,10 @@ pub unsafe extern "C" fn ib_cursor_open_table_using_id(
         let trx = unsafe { trx_of(ib_trx) };
         let (rt, engine) = current()?;
         open(ib_crsr, rt, trx, |rt, trx| {
-            block_on(rt, engine.open_table_using_id(TableId(table_id), trx))
+            block_on_if_it_waits(
+                rt,
+                engine.open_table_using_id(TableId(table_id), trx),
+            )
         })
     })
 }
@@ -99,7 +102,10 @@ pub unsafe extern "C" fn ib_cursor_open_index_using_id(
         let trx = unsafe { trx_of(ib_trx) };
         let (rt, engine) = current()?;
         open(ib_crsr, rt, trx, |rt, trx| {
-            block_on(rt, engine.open_index_using_id(IndexId(index_id), trx))
+            block_on_if_it_waits(
+                rt,
+                engine.open_index_using_id(IndexId(index_id), trx),
+            )
         })
     })
 }
@@ -118,7 +124,7 @@ pub unsafe extern "C" fn ib_cursor_open_index_using_name(
         // SAFETY: C string argument.
         let name = unsafe { cstr(index_name, "index_name") }?;
         open(ib_crsr, c.rt.clone(), c.trx.clone(), |rt, _| {
-            block_on(rt, c.cur.open_index_using_name(name))
+            block_on_if_it_waits(rt, c.cur.open_index_using_name(name))
         })
     })
 }
@@ -156,8 +162,8 @@ pub unsafe extern "C" fn ib_cursor_close(ib_crsr: ib_crsr_t) -> ib_err_t {
             return Err(invalid("ib_crsr is NULL"));
         }
         // SAFETY: a live handle the caller gives up.
-        let c = unsafe { Box::from_raw(ib_crsr) };
-        block_on(&c.rt, c.cur.close())?
+        drop(unsafe { Box::from_raw(ib_crsr) });
+        Ok(())
     })
 }
 

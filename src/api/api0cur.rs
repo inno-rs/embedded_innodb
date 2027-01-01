@@ -178,7 +178,7 @@ pub fn poll_at_once<F: Future>(f: Pin<&mut F>) -> Poll<F::Output> {
 }
 
 /// The end of [`poll_at_once`], if this is in it.
-async fn enter_runtime() {
+pub(super) async fn enter_runtime() {
     if AT_ONCE.get() {
         yield_now().await;
     }
@@ -290,7 +290,7 @@ impl<'t> Cursor<'t> {
         rt: Arc<RowTable>,
         index: usize,
     ) -> Result<Cursor<'t>> {
-        let meta = Arc::new(TableMeta::from_dict(&rt.dict)?);
+        let meta = rt.meta()?.clone();
         // dict_table_increment_handle_count: a DROP TABLE waits in the
         // background drop list until the cursor is closed.
         rt.dict.shared.inc_handles();
@@ -388,6 +388,7 @@ impl<'t> Cursor<'t> {
         let rt = match &cached {
             Some((rt, _handle)) => rt.clone(),
             None => {
+                enter_runtime().await;
                 _entered = enter_dict(srv, self.trx).await?;
                 // The open cursor keeps the table in the cache (its handle
                 // count), so it is normally there; if not, the cursor's view
@@ -516,8 +517,7 @@ impl<'t> Cursor<'t> {
         l.inserted = None;
         let old = std::mem::replace(&mut l.rt, rt);
         old.dict.shared.dec_handles();
-        let table = TableMeta::from_dict(&l.rt.dict)?;
-        self.table = Arc::new(table);
+        self.table = l.rt.meta()?.clone();
         let l = self.live()?;
         let search_tuple = l.pb.search_tuple.clone();
         let mut row_cache = l.pb.row_cache.clone();
