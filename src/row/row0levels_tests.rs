@@ -351,8 +351,9 @@ async fn check(
     levels
 }
 
-/// Trees grow, shrink, grow again and become empty. `INNODB_LEVELS_SEED` and
-/// `INNODB_LEVELS_ROWS` choose another run.
+/// Trees grow, shrink, grow again and become empty. `INNODB_LEVELS_SEED`,
+/// `INNODB_LEVELS_ROWS`, `INNODB_LEVELS_FRAMES` (180 or more) and
+/// `INNODB_LEVELS_TASKS` choose another run, and `INNODB_STRESS` adds pauses.
 async fn grow_and_shrink(
     pages: Pages,
     (key_format, page_format): Formats,
@@ -367,6 +368,8 @@ async fn grow_and_shrink(
     // Inner pages keep only a part of long keys that begin alike.
     let rows = if matches!(pages, Pages::LongKeys) { 600 } else { 200 };
     let n = var("INNODB_LEVELS_ROWS", rows) as usize;
+    let frames = var("INNODB_LEVELS_FRAMES", frames as u64) as usize;
+    let n_tasks = var("INNODB_LEVELS_TASKS", n_tasks as u64) as usize;
     let mut opts = PoolOpts::new(pool_from_env(), frames);
     opts.zip_size = pages.zip_size();
     let mut e = Env::new_pool_with(opts, key_format).await;

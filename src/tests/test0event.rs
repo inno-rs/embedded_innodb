@@ -33,11 +33,16 @@ use std::{
     fmt::Debug,
     ops::Deref,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
 use parking_lot::Mutex;
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 use tokio::{sync::oneshot, task::Id, time::Instant};
 
 use crate::{
@@ -650,6 +655,35 @@ pub(crate) async fn between_steps() {
     });
     if let Some(wait) = wait {
         wait.await;
+    }
+}
+
+/// Pauses in `INNODB_STRESS` of 1000 calls, so that other tasks change what the
+/// caller has seen before. That makes rare orders of the tasks likely.
+/// `INNODB_STRESS_SEED` chooses other pauses. Called between the steps of
+/// a statement, and before each wait for a page, a frame or a latch.
+pub(crate) async fn random_pause() {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let var = |name| std::env::var(name).map_or(0, |s| s.parse().unwrap());
+    static SHARE: OnceLock<u32> = OnceLock::new();
+    static SEED: OnceLock<u32> = OnceLock::new();
+    let share = *SHARE.get_or_init(|| var("INNODB_STRESS"));
+    if share == 0 {
+        return;
+    }
+    let seed = *SEED.get_or_init(|| var("INNODB_STRESS_SEED"));
+    let call = CALLS.fetch_add(1, Relaxed);
+    let mut rng = ChaCha8Rng::seed_from_u64(u64::from(seed) << 32 | call);
+    if rng.random_range(0..1000) >= share {
+        return;
+    }
+    if rng.random_bool(0.125) {
+        let time = Duration::from_micros(rng.random_range(100..3000));
+        tokio::time::sleep(time).await;
+    } else {
+        for _ in 0..rng.random_range(1..20) {
+            tokio::task::yield_now().await;
+        }
     }
 }
 
