@@ -49,7 +49,7 @@ latch, or `PageEnv::read()` if it only reads, which reserves none).
 
 ## Writing pages back
 
-The flusher writes up to 64 pages at the same time. If some of them can't be written,
+The flusher writes up to 64 pages at the same time, or up to 128 if the log needs room. If some of them can't be written,
 they stay in the pool as changed, and their copies in the doublewrite buffer stay too,
 until these pages are durable. After such an error nothing is
 written before the next start, except if the disk was full (see [os and fil](os-fil.md)).

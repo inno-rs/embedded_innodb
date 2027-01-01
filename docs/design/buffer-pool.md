@@ -31,7 +31,7 @@ frame address, where frames live, the replacement policy, and how memory goes ba
 | D6 | **Misses are read by a detached completion task that owns the X latch.** A cancelled requester never leaves a page half-read or locked. Frame memory is never released while I/O is in flight. | 3.3 |
 | D7 | **No `NO_LATCH` mode.** Reference callers that use `RW_NO_LATCH` under the index lock take S latches from P5 and optimistic reads from P8. | 2.2 |
 | D8 | Flush list ordered by `oldest_modification`, kept under one mutex taken inside the log mutex at mtr commit (the 1.0.6 protocol). WAL rule: one `log.flush_up_to(max newest)` per write batch. | 3.4 |
-| D9 | Pages are **stamped (LSN and both 1.0.6 checksums) on a copy**, the doublewrite staging buffer, never in the shared frame. Batches are at most 64 pages, one doublewrite block, matching the vmcache 64-page eviction batch. | 3.5 |
+| D9 | Pages are **stamped (LSN and both 1.0.6 checksums) on a copy**, the doublewrite staging buffer, never in the shared frame. Batches are at most 64 pages, one doublewrite block, matching the vmcache 64-page eviction batch. Only a batch that the log asks for has up to 128, in both blocks. | 3.5 |
 | D10 | Replacement policy: `HashPool` uses InnoDB **midpoint LRU** (reusing `buf0lru` logic). `VmPool` uses **clock with marking** in the state word, plus "insert as marked" for scans and read-ahead. | 3.7, 4.4, 5.5 |
 | D11 | `VmPool` uses a few huge `MAP_NORESERVE` **arenas**, each tablespace owning power-of-two **segments** with doubling growth. `page_no → address` is arithmetic. A dense **descriptor table** replaces the paper's residency hash table and holds per-resident metadata. | 5.2–5.4 |
 | D12 | OS memory release goes behind a `VmOps` trait: Linux `MADV_DONTNEED`, Darwin `mmap MAP_FIXED` remap (macOS is tested, not officially supported), exmap later and only without optimistic reads. VM pages larger than 16 KiB mean `VmPool` cannot be used, and the pool falls back to `HashPool`. | 5.6 |
@@ -576,8 +576,8 @@ copy frame → staging slot i; record copied_newest = newest; set being_written
 release the S latch                                     (D19: writers may proceed)
 stamp staging copy: buf_flush_init_for_writing(copy, copied_newest, use_checksums)
   ▼
-doublewrite on:  write staging → space 0 pages 64.. (block1) or 128.. (block2),
-                 fsync space 0
+doublewrite on:  write staging → space 0 pages 64.. (block1) or 128.. (block2), or both,
+                 fsync space 0 once
   ▼
 write all staging pages to their homes (space, page_no) at the same time,
                  neighbours in a file with one write, via write_all_at_raw; wait until every write has ended
@@ -659,14 +659,43 @@ for each page: clear being_written;
   The format is unaffected. Pool-structure locks are never held across I/O.
 - **Doublewrite (D9).** The area is fixed: `TRX_SYS_DOUBLEWRITE_BLOCK1 = 64`, `BLOCK2 = 128`, 64
   pages each, so pages 64..191 of space 0. The header sits at offset 16184 of page 5 with magic
-  536853855 (ON_DISK.md section 7). A batch of 64 pages fills exactly one block. That is both the
-  [VMC] section 3.4 eviction batch size and `FSP_EXTENT_SIZE`. The `DoubleWrite` component has an
-  async mutex, so at most two blocks are in flight, one per area half. The mutex is held across the
-  dblwr write and fsync, which is the one deliberate lock-across-I/O. It is an async mutex, so it
-  only queues other batches and never blocks a worker thread. At startup, `DoubleWrite::restore`
-  runs before redo recovery.
-- **The home writes of a batch run at the same time,** so a disk with a deep queue has up to 64 of
-  them to do. They are futures that the one task of the batch polls, not tasks of their own, so a
+  536853855 (ON_DISK.md section 7). Batches have up to 64 pages, which fill one block. That is both
+  the [VMC] section 3.4 eviction batch size and `FSP_EXTENT_SIZE`. The `DoubleWrite` component has
+  an async mutex for each block, so at most two batches are in flight. The mutex is held until the
+  pages of the batch are durable at their own places, which is the one deliberate lock-across-I/O.
+  It is an async mutex, so it only queues other batches and never blocks a worker thread. At
+  startup, `DoubleWrite::restore` runs before redo recovery, and reads both blocks.
+- **A batch in both blocks.** At first every batch had one block, so that an eviction can write
+  while the background flusher does. 1.0.6 has a single buffer of 128 pages: it writes both blocks,
+  then one fsync, and everybody else waits for the end. A batch that the log asks for (`preflush`)
+  now does the same if both blocks are free, because then twice as many pages cost the same fsyncs.
+  That holds for the one in the background and for the one that callers wait for. If only the
+  second had 128 pages, every batch in the background would take the time of a full one for half
+  the pages, and on a disk with a slow fsync the log would get room more slowly. On a simulated
+  disk, where each fsync is a wait of 75 ms and the real one isn't called, 32 threads with a full
+  log of 8 MB did 262 to 271 operations per second with 64 pages, 291 to 385 with 128 only in the
+  batches that callers wait for, and 463 to 482 with 128 in both. (Three rounds in turn, just before
+  the change.) On a real NVMe disk, with an fsync of 2.7 ms and one for each commit, the same full
+  log gave 4,114 to 4,225 operations per second with 64 pages and 5,820 to 6,252 with 128 in both.
+  The longest operation took 0.19 to 0.32 s before and 0.09 to 0.13 s after. With a log of 128 MB,
+  8 and 32 threads were as fast as before. (Three rounds of 24 s in turn, pool of 256 MB.)
+  With a log of 1 GB, both versions write the same number of pages up to the same LSN. All other
+  batches still have at most 64 pages and one block: evictions, the background flusher, and single
+  pages.
+
+  - The batch for the log takes the first free block, as any other. It only tries to get the second
+    one. If that is busy, it writes its pages in two rounds through the block that it has, as two
+    batches did before. So nobody waits for a block while they have one, and there is no deadlock.
+  - While it has both, an eviction or a single page waits until its pages are durable, which are as
+    many fsyncs as for a batch of 64 pages. Whoever waits gets the next free block: the mutexes are
+    fair, so another batch for the log can't take both again before them.
+  - A page is torn at home only after all copies in both blocks are synced. If the power fails
+    before, the copies can be torn, in both blocks, but then no page of the batch is written at its
+    own place yet.
+  - After a failed write, each block keeps the torn pages whose copies it has. If they were kept
+    with the other one, a batch could replace the only good copies.
+- **The home writes of a batch run at the same time,** so a disk with a deep queue has up to 128
+  of them to do. They are futures that the one task of the batch polls, not tasks of their own, so a
   simulated run with a fixed seed stays reproducible. They write straight from the staging buffer,
   without a copy per page. If a write fails, the batch still waits for all others. Then it fsyncs
   what was written, and only then does it give back its doublewrite block. Several pages can be
@@ -676,7 +705,7 @@ for each page: clear being_written;
   nothing is written any more until the next start.
 - **Neighbours are written together (#901).** The pages of a batch are copied in the order of their
   places, so pages that follow each other in a file also do so in the staging buffer. They go to the
-  file with one write, of up to 64 pages (1 MiB). While a table is filled, nearly all pages of a
+  file with one write, of up to 128 pages (2 MiB). While a table is filled, nearly all pages of a
   batch are neighbours, and before this change each of them had a write of its own. With random
   changes there are few neighbours, and then only the sorting is added. Compressed pages, and spaces
   with several files, still have one write per page. A write of several pages can leave any of them
@@ -718,12 +747,13 @@ With vmcache, YCSB A writes about 13 % more pages because of it (8.0 % more than
 4.2 % fewer, both with the change of #924 below, medians of 4 runs), and that is accepted, because the
 engine ignored its own limit before and 1.0.6 keeps to it in the same way.
 
-The log asks for its oldest pages itself (`preflush`). Past the asynchronous limit of the age,
-the caller starts one batch in the background and goes on. There is at most one for each pool,
-and it is always filled with the next-oldest pages: the pages get too old one after the other, so
-each caller would write a single one otherwise, with an fsync of the doublewrite buffer and of the
-table for it (#774). If the batch fails, its pages stay dirty and the next caller starts another
-one. A caller gets an error only once no data file can be written any more.
+The log asks for its oldest pages itself (`preflush`). Past the asynchronous limit of the age, the
+caller starts one batch in the background and goes on. There is at most one for each pool. It has
+up to 128 pages (see 3.5), and it is always filled with the next-oldest ones: the pages get too old
+one after the other, so each caller would write a single one otherwise, with an fsync of the
+doublewrite buffer and of the table for it (#774). If the batch fails, its pages stay dirty and the
+next caller starts another one. A caller gets an error only once no data file can be written any
+more.
 
 Past the synchronous limit, callers wait for that batch. If the log still has no room, one of them
 writes a batch, and the others wait for its end and get its error, too. This batch is also filled
@@ -1810,7 +1840,7 @@ normative and is reflected in the body text above.
 | Q4 | May the flusher release the S latch right after the staging copy? | **Yes** (D19, 3.5). | Writers are blocked for one memcpy instead of an I/O. Re-dirtying is detected, and the on-disk format is unaffected. |
 | Q5 | Is `VmPool` supported on macOS, and which Darwin release method is the default? | **Tested, not officially supported; release via `mmap MAP_FIXED` remap.** | Remap is eager and zeroing like Linux, so behaviour stays predictable on dev machines. Production is Linux. |
 | Q6 | Default `vm_address_reserve`, and what happens when it is exceeded? | **16 TiB, configurable; exceeding it gives `DB_OUT_OF_FILE_SPACE`.** | Far below the 128 TiB user VA. The error is explicit, with no silent implementation switch at runtime. |
-| Q7 | Is doublewrite with two batches in flight (one per area half) enough? | **Yes, sufficient.** | It matches the fixed 2×64-page area; `doublewrite=false` remains available as in 1.0.6. |
+| Q7 | Is doublewrite with two batches in flight (one per area half) enough? | **Yes, sufficient.** | It matches the fixed 2×64-page area. A batch that the log asks for can have both halves if they are free (3.5); `doublewrite=false` remains available as in 1.0.6. |
 | Q8 | exmap read-protects freed pages, which breaks optimistic readers. Support exmap only without optimistic reads, or add a fault handler? | **exmap only without optimistic reads**; the two together are rejected at startup. | A SIGSEGV handler is fragile and platform-specific. exmap is opt-in anyway (P9). |
 | Q9 | Are compressed pages and the adaptive hash index out of scope for both pools? | Compressed pages: **supported** since the compressed-table port (section 10.3). AHI: **out of scope**, off (`adaptive_hash_index=false`). | Uncompressed compatibility came first (ON_DISK.md section 2); the AHI is not needed for the format. |
 | Q10 | Can any `ib_*` handle hold a page latch across API calls? | **Never.** | 1.0.6 commits the mtr per call; this lets borrowed `'p` guards (D3) cover all hot paths. |
@@ -1850,7 +1880,7 @@ Deviations from the text above, all compatible with the on-disk format:
   through `as_mut` is dropped without an LSN.
 - **WAL force happens after the staging copy** (and after the S latch is released), using the
   copied `newest_modification` values, so no latch is held across the `flush_up_to` await.
-- **Doublewrite block reservation** is held until the batch's home writes are fsynced, not only
+- **The reservation of doublewrite blocks** is held until the batch's home writes are fsynced, not only
   across the doublewrite write; otherwise a second batch could overwrite the copy of a page whose
   home write is still in flight. Block locations come from the trx-sys header
   (`DoubleWrite::from_trx_sys`, magic required) or are given explicitly (`PoolDeps::doublewrite`);

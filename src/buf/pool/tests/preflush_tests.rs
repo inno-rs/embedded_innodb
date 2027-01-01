@@ -10,7 +10,9 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use tracing::Level;
 
-use super::conformance::{Env, SPACE, bump, cfg, initial_page, pid};
+use super::conformance::{
+    Env, SPACE, WriteGate, bump, cfg, initial_page, pid,
+};
 use crate::{
     buf::{
         buf0checksum::buf_flush_init_for_writing,
@@ -426,6 +428,59 @@ async fn doublewrite_restore_from_trx_sys_header() {
     assert_eq!(d.restore(&env.fil, true).await.unwrap(), 0);
 }
 
+/// A batch that the log waits for has 100 pages. With both blocks of the
+/// doublewrite buffer free, all copies need one fsync, and a start restores torn
+/// pages from both. While another batch has one block, nobody waits for that: the
+/// pages go through the other one in two rounds.
+#[tokio::test]
+async fn a_batch_for_the_log_takes_the_free_blocks() {
+    const PAGES: u32 = 100;
+    let env = Env::with_pages(512);
+    let mut deps = env.deps();
+    deps.doublewrite = Some([64, 128]);
+    let p = HashPool::new(BufPoolConfig::with_frames(256), deps).unwrap();
+    let change = async || {
+        let oldest = env.wal.lsn.current();
+        for n in 0..PAGES {
+            bump(&env, &p, n).await.unwrap();
+        }
+        env.wal.flushed.store(env.wal.lsn.current(), Ordering::SeqCst);
+        oldest + 1
+    };
+    let limit = change().await;
+    assert_eq!(p.preflush(limit, true).await, Ok(true));
+    let s = p.stats();
+    assert_eq!((s.pages_dirty, s.dblwr_writes), (0, 1), "{s:?}");
+    let torn = [3, 63, 64, 99];
+    for n in torn {
+        let mut page = env.disk_page(SPACE, n).await;
+        page[8192..].fill(1);
+        env.put_disk_page(n, &page).await;
+    }
+    let d = DoubleWrite::new(64, 128);
+    assert_eq!(d.restore(&env.fil, true).await.unwrap(), torn.len());
+
+    bump(&env, &p, 200).await.unwrap();
+    let gate = Arc::new(WriteGate::default());
+    let at = 200 * UNIV_PAGE_SIZE as u64;
+    env.io.gate_writes_at.lock().insert(at, gate.clone());
+    let mut other = Box::pin(p.flush_list_up_to(Lsn::MAX, 1));
+    tokio::select! {
+        _ = &mut other => panic!("the page is still being written"),
+        () = gate.reached.notified() => {}
+    }
+    let limit = change().await;
+    let batch = p.preflush(limit, true);
+    let batch = tokio::time::timeout(Duration::from_secs(20), batch).await;
+    // The page of the other one is older.
+    assert_eq!(batch.expect("it waits for the other batch"), Ok(false));
+    let s = p.stats();
+    assert_eq!((s.pages_dirty, s.dblwr_writes), (1, 4), "{s:?}");
+    gate.open.notify_one();
+    assert_eq!(other.await.unwrap().pages_written, 1);
+    p.debug_check_quiescent();
+}
+
 /// Torn pages are written again from their copies before any batch gets a
 /// block, not only the block with the copies. Otherwise the copy could replace a newer
 /// version.
@@ -441,17 +496,22 @@ async fn a_torn_page_is_written_before_a_newer_version() {
     };
     let [old, new, other_page] =
         [image(3, 8000), image(3, 9000), image(4, 8000)];
-    let busy = d.write_block(fil, &[]).await.unwrap();
-    let slot = d.write_block(fil, &old).await.unwrap();
+    let write = async |pages| {
+        let mut slots = d.write_blocks(fil, pages).await.unwrap();
+        assert_eq!(slots.len(), 1);
+        slots.remove(0)
+    };
+    let busy = write(&[]).await;
+    let slot = write(&old).await;
     assert_eq!(slot.first_page, 128);
     slot.keep(vec![(pid(4), other_page.clone()), (pid(3), old.clone())]);
     drop(busy);
-    let slot = d.write_block(fil, &new).await.unwrap();
+    let slot = write(&new).await;
     assert_eq!(slot.first_page, 64);
     assert!(env.disk_page(SPACE, 3).await == old);
     assert!(env.disk_page(SPACE, 4).await == other_page);
     env.put_disk_page(3, &new).await;
-    let other = d.write_block(fil, &[]).await.unwrap();
+    let other = write(&[]).await;
     assert_eq!(other.first_page, 128);
     assert!(env.disk_page(SPACE, 3).await == new);
 }

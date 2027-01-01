@@ -2106,27 +2106,29 @@ fn next_write(env: &Env) -> Arc<WriteGate> {
 /// next-oldest ones. If the log can wait, it does so in the background. If not,
 /// the caller learns whether that was enough.
 pub(crate) async fn a_preflush_fills_its_batch<F: PoolFactory>() {
-    let env = Env::new();
-    let (p, starts) = pool_to_preflush::<F>(&env, env.deps()).await;
-    let written = async |n: usize| {
-        p.wait_io_idle().await;
-        assert_eq!(p.oldest_modification(), starts.get(n).copied());
-        assert_eq!(p.stats().pages_dirty, 16 - n);
-    };
-    assert_eq!(p.preflush(starts[1], true).await, Ok(true));
-    written(4).await;
-    at_once(p.preflush(starts[5], false)).unwrap();
-    written(8).await;
-    // Nothing is too old.
-    at_once(p.preflush(starts[8], false)).unwrap();
-    assert_eq!(p.preflush(starts[8], true).await, Ok(true));
-    written(8).await;
-    // More than a batch.
-    assert_eq!(p.preflush(starts[13], true).await, Ok(false));
-    written(12).await;
-    assert_eq!(p.preflush(starts[13], true).await, Ok(true));
-    written(16).await;
-    F::quiescent(&p).await;
+    for sync in [false, true] {
+        let env = Env::new();
+        let (p, starts) = pool_to_preflush::<F>(&env, env.deps()).await;
+        let written = async |n: usize| {
+            p.wait_io_idle().await;
+            assert_eq!(p.oldest_modification(), starts.get(n).copied());
+            assert_eq!(p.stats().pages_dirty, 16 - n);
+        };
+        if sync {
+            // It is more than a batch.
+            assert_eq!(p.preflush(starts[9], true).await, Ok(false));
+        } else {
+            at_once(p.preflush(starts[1], false)).unwrap();
+        }
+        written(8).await;
+        // Nothing is too old.
+        at_once(p.preflush(starts[8], false)).unwrap();
+        assert_eq!(p.preflush(starts[8], true).await, Ok(true));
+        written(8).await;
+        assert_eq!(p.preflush(starts[9], true).await, Ok(true));
+        written(16).await;
+        F::quiescent(&p).await;
+    }
 }
 
 /// Nobody waits for the log only because the batch is full.
@@ -2159,13 +2161,13 @@ pub(crate) async fn a_full_preflush_waits_for_no_other_page<F: PoolFactory>() {
     let r = tokio::time::timeout(Duration::from_secs(20), wait).await;
     assert_eq!(r.expect("it waits for the latch"), Ok(true));
     assert_eq!(p.oldest_modification(), Some(starts[1]));
-    assert_eq!(p.stats().pages_dirty, 13);
+    assert_eq!(p.stats().pages_dirty, 9);
     // Only this one is too old: the others don't help.
     for sync in [true, false] {
         assert_eq!(p.preflush(starts[2], sync).await, Ok(true));
     }
     p.wait_io_idle().await;
-    assert_eq!(p.stats().pages_dirty, 13);
+    assert_eq!(p.stats().pages_dirty, 9);
     drop(held);
     F::quiescent(&p).await;
 }
@@ -2184,20 +2186,25 @@ pub(crate) async fn a_preflush_meets_latched_pages<F: PoolFactory>() {
         p.stats().pages_dirty
     };
     let held = get(&p, 0, LatchMode::Exclusive).await.unwrap();
-    assert_eq!(dirty().await, 13);
+    assert_eq!(dirty().await, 9);
     assert_eq!(p.oldest_modification(), Some(starts[0]));
     drop(held);
-    assert_eq!(dirty().await, 9);
+    assert_eq!(dirty().await, 1);
 
+    // Younger ones that it could write.
+    for n in 0..4 {
+        bump(&env, &p, n).await.unwrap();
+    }
+    let limit = starts[15] + 1;
     let gate = next_write(&env);
-    let others = p.flush_list_up_to(starts[8], 1);
+    let others = p.flush_list_up_to(limit, 1);
     let (r, ()) = tokio::join!(others, async {
         gate.reached.notified().await;
         for _ in 0..5 {
-            at_once(p.preflush(starts[8], false)).unwrap();
+            at_once(p.preflush(limit, false)).unwrap();
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        assert_eq!(p.stats().pages_dirty, 9);
+        assert_eq!(p.stats().pages_dirty, 5);
         gate.open.notify_one();
     });
     assert_eq!(r.unwrap().pages_written, 1);
@@ -2226,11 +2233,11 @@ pub(crate) async fn one_preflush_at_a_time<F: PoolFactory>() {
     gate.open.notify_one();
     let end = tokio::time::timeout(Duration::from_secs(20), wait).await;
     end.expect("nobody woke the caller").unwrap();
-    assert_eq!(p.oldest_modification(), Some(starts[4]));
-    // The next one can begin.
-    at_once(p.preflush(starts[5], false)).unwrap();
-    p.wait_io_idle().await;
     assert_eq!(p.oldest_modification(), Some(starts[8]));
+    // The next one can begin.
+    at_once(p.preflush(starts[9], false)).unwrap();
+    p.wait_io_idle().await;
+    assert_eq!(p.oldest_modification(), None);
     F::quiescent(&p).await;
 }
 
@@ -2248,8 +2255,8 @@ pub(crate) async fn preflushes_wait_for_each_other<F: PoolFactory>() {
         () = reached => (),
     }
     let mut near = Box::pin(p.preflush(starts[1], true));
-    let mut far = Box::pin(p.preflush(starts[9], true));
-    let mut middle = Box::pin(p.preflush(starts[5], true));
+    let mut far = Box::pin(p.preflush(starts[13], true));
+    let mut middle = Box::pin(p.preflush(starts[9], true));
     let others = async { tokio::join!(&mut near, &mut far, &mut middle) };
     let early = tokio::time::timeout(Duration::from_millis(20), others);
     assert!(early.await.is_err(), "nobody waits for the batch");
@@ -2261,7 +2268,7 @@ pub(crate) async fn preflushes_wait_for_each_other<F: PoolFactory>() {
     let all = async { tokio::join!(first, near, far, middle) };
     let r = tokio::time::timeout(long, all).await.expect("somebody hangs");
     assert_eq!(r, (Ok(true), Ok(true), Ok(false), Ok(false)));
-    assert_eq!(p.oldest_modification(), Some(starts[4]));
+    assert_eq!(p.oldest_modification(), Some(starts[8]));
     F::quiescent(&p).await;
 }
 
@@ -2338,7 +2345,7 @@ pub(crate) async fn a_shutdown_meets_a_preflush<F: PoolFactory>() {
         gate.open.notify_one();
         let end = tokio::time::timeout(Duration::from_secs(20), end).await;
         end.expect("the shutdown hangs").unwrap();
-        let left = if mode == ShutdownFlush::NoFlush { 12 } else { 0 };
+        let left = if mode == ShutdownFlush::NoFlush { 8 } else { 0 };
         assert_eq!(p.stats().pages_dirty, left);
         at_once(p.preflush(Lsn::MAX, false)).unwrap();
         p.wait_io_idle().await;
@@ -2386,19 +2393,19 @@ pub(crate) async fn a_preflush_fails<F: PoolFactory>() {
     env.io.fail_writes.store(false, Ordering::SeqCst);
     at_once(p.preflush(starts[1], false)).unwrap();
     p.wait_io_idle().await;
-    assert_eq!(p.stats().pages_dirty, 12);
+    assert_eq!(p.stats().pages_dirty, 8);
 
     env.io.torn_by_error.store(true, Ordering::SeqCst);
-    let page_5 = 5 * UNIV_PAGE_SIZE as u64;
-    env.io.tear_writes_at.lock().push(page_5);
-    at_once(p.preflush(starts[5], false)).unwrap();
+    let page_9 = 9 * UNIV_PAGE_SIZE as u64;
+    env.io.tear_writes_at.lock().push(page_9);
+    at_once(p.preflush(starts[9], false)).unwrap();
     p.wait_io_idle().await;
     assert!(env.fil.has_failed());
     for sync in [false, false, true, false] {
-        let r = p.preflush(starts[5], sync).await;
+        let r = p.preflush(starts[9], sync).await;
         assert_eq!(r, Err(DbErr::IoError));
     }
-    assert_eq!(p.stats().pages_dirty, 12);
+    assert_eq!(p.stats().pages_dirty, 8);
     F::quiescent(&p).await;
 }
 
@@ -2555,7 +2562,7 @@ pub(crate) async fn a_waiter_meets_a_bad_preflush<F: PoolFactory>() {
     wal.open.notify_one();
     let r = tokio::time::timeout(long, wait).await;
     r.expect("the waiter hangs").unwrap();
-    assert_eq!(p.oldest_modification(), Some(starts[4]));
+    assert_eq!(p.oldest_modification(), Some(starts[8]));
     F::quiescent(&p).await;
 }
 
@@ -2807,13 +2814,13 @@ pub(crate) async fn a_checkpoint_sees_a_page_being_written<F: PoolFactory>() {
     assert_eq!(p.oldest_modification(), Some(starts[0]));
     gate.open.notify_one();
     p.wait_io_idle().await;
-    assert_eq!(p.oldest_modification(), Some(starts[4]));
+    assert_eq!(p.oldest_modification(), Some(starts[8]));
     env.io.torn_by_error.store(true, Ordering::SeqCst);
-    let page_6 = 6 * UNIV_PAGE_SIZE as u64;
-    env.io.tear_writes_at.lock().push(page_6);
-    at_once(p.preflush(starts[5], false)).unwrap();
+    let page_10 = 10 * UNIV_PAGE_SIZE as u64;
+    env.io.tear_writes_at.lock().push(page_10);
+    at_once(p.preflush(starts[9], false)).unwrap();
     p.wait_io_idle().await;
-    assert_eq!(p.oldest_modification(), Some(starts[4]));
+    assert_eq!(p.oldest_modification(), Some(starts[8]));
     F::quiescent(&p).await;
 }
 

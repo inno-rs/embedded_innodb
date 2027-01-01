@@ -17,9 +17,11 @@
 //!    tablespace), filling them, adding indexes (and dropping tables, see
 //!    [`DROP_TABLES`]); and a
 //!    task forcing a full flush and checkpoint now and then, so that some
-//!    kills land in one. Every operation is reported on stdout after it
+//!    kills land in one; and a task writing batches as for a full log, which
+//!    use both blocks of the doublewrite buffer. Every operation is reported on stdout after it
 //!    succeeded, every commit before it starts and after it returned.
-//! 3. The test kills the child after a random delay and rebuilds from its
+//! 3. The test kills the child after a random delay, every other time just after
+//!    such a batch has begun, and rebuilds from its
 //!    report what must be on disk: every reported commit, and possibly the
 //!    one in flight in each task.
 //! 4. The engine restarts on the files: redo recovery, doublewrite
@@ -60,7 +62,7 @@ use innodb::{
         CfgValue, ColAttr, ColType, Config, Cursor, DbErr, Engine, Error,
         LckMode, ShutdownMode, SrchMode, TableSchema, TblFmt, TrxLevel,
     },
-    buf::pool::PoolImpl,
+    buf::pool::{BufferPool, PoolImpl},
 };
 
 const ROLE_ENV: &str = "ENGINE_CRASH_ROLE";
@@ -603,6 +605,28 @@ async fn ddl_task(e: Engine, seed: u64) {
     }
 }
 
+/// Writes a batch now and then as if the log had no room, until the process is
+/// killed.
+async fn batch_task(e: Engine) {
+    let srv = e.srv().unwrap().clone();
+    let pool = &srv.stack.pool;
+    loop {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let before = pool.stats();
+        let Some(oldest) = pool.oldest_modification() else { continue };
+        if before.pages_dirty < 100 {
+            continue;
+        }
+        report("BATCH".into());
+        pool.preflush(oldest + 1, true).await.unwrap();
+        let now = pool.stats();
+        let pages = now.dblwr_pages_written - before.dblwr_pages_written;
+        if pages > 64 * (now.dblwr_writes - before.dblwr_writes) {
+            report("BOTH".into());
+        }
+    }
+}
+
 fn child() {
     let dir = PathBuf::from(std::env::var(DIR_ENV).unwrap());
     let seed: u64 = std::env::var(SEED_ENV).unwrap().parse().unwrap();
@@ -620,6 +644,7 @@ fn child() {
             tokio::spawn(dml_task(e.clone(), k, seed));
         }
         tokio::spawn(ddl_task(e.clone(), seed));
+        tokio::spawn(batch_task(e.clone()));
         // Checkpoints now and then; the insert buffer's activity.
         let mut rng = Rng::new(seed ^ 0xC4EC);
         loop {
@@ -890,6 +915,7 @@ fn run_and_kill(dir: &Path, imp: PoolImpl, seed: u64) -> String {
     let stdout = child.stdout.take().unwrap();
     let lines = Arc::new(Mutex::new(String::new()));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (batch_tx, batch_rx) = std::sync::mpsc::channel();
     let reader = {
         let lines = lines.clone();
         std::thread::spawn(move || {
@@ -898,6 +924,9 @@ fn run_and_kill(dir: &Path, imp: PoolImpl, seed: u64) -> String {
                 // (libtest may print "test child_entry ... " first.)
                 if l.ends_with("READY") {
                     let _ = ready_tx.send(());
+                }
+                if l == "BATCH" {
+                    let _ = batch_tx.send(());
                 }
                 let mut s = lines.lock().unwrap();
                 s.push_str(&l);
@@ -909,7 +938,14 @@ fn run_and_kill(dir: &Path, imp: PoolImpl, seed: u64) -> String {
         panic!("{imp:?} seed {seed}: the child did not start")
     });
     let mut rng = Rng::new(seed ^ 0x4B11);
-    std::thread::sleep(Duration::from_millis(200 + rng.below(2500)));
+    if seed % 2 == 0 {
+        for _ in 0..2 + rng.below(10) {
+            batch_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        }
+        std::thread::sleep(Duration::from_micros(rng.below(4000)));
+    } else {
+        std::thread::sleep(Duration::from_millis(200 + rng.below(2500)));
+    }
     if let Ok(Some(status)) = child.try_wait() {
         panic!("{imp:?} seed {seed}: the child exited early: {status}");
     }
@@ -930,6 +966,7 @@ fn crash_matrix(imp: PoolImpl) {
     std::fs::create_dir_all(&template).unwrap();
     rt.block_on(prepare(&template));
     let mut ibuf_total = 0;
+    let mut both_total = 0;
     for seed in 1..=6u64 {
         let ctx = format!("{imp:?} seed {seed}");
         let dir = tmp.path().join(format!("s{seed}"));
@@ -943,6 +980,8 @@ fn crash_matrix(imp: PoolImpl) {
         }
         let (res, ibuf) = outcomes(&out);
         ibuf_total += ibuf;
+        let both = out.lines().filter(|l| *l == "BOTH").count();
+        both_total += both;
         let commits = out.lines().filter(|l| l.starts_with("K ")).count();
         let in_flight = res.iter().filter(|o| o.alt.is_some()).count();
         rt.block_on(async {
@@ -973,12 +1012,13 @@ fn crash_matrix(imp: PoolImpl) {
             e.shutdown(ShutdownMode::Normal).await.unwrap();
         });
         println!(
-            "{ctx}: {commits} commits, {in_flight} commits in flight at the kill, {} DDL tables, {ibuf} ibuf inserts",
+            "{ctx}: {commits} commits, {in_flight} commits in flight at the kill, {} DDL tables, {ibuf} ibuf inserts, {both} batches in both blocks",
             res[DDL_TASK as usize].committed.len()
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
     assert!(ibuf_total > 0, "{imp:?}: the insert buffer was never used");
+    assert!(both_total > 0, "{imp:?}: no batch had both blocks");
 }
 
 /// Entry point of the child processes; a no-op in a normal test run.

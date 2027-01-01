@@ -116,7 +116,7 @@ into the FIL header/trailer.
 Pages are written twice, first to two extents that are reserved in the system tablespace,
 and then to their real places, so that a [torn page](../recovery.html) can be repaired.
 [To the disk and back](../file-io.html#batch) shows the order of the writes and syncs. A batch
-has up to 64 pages. After a crash, [recovery](recovery.md#2-doublewrite-restoration) puts
+has up to 64 pages, or up to 128 if the log needs room. After a crash, [recovery](recovery.md#2-doublewrite-restoration) puts
 the copies of torn pages back.
 
 ## Read-ahead

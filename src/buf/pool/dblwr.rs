@@ -9,12 +9,13 @@
 //! Design 3.5, D9; ON_DISK.md section 7. The area is two blocks of
 //! `FSP_EXTENT_SIZE = 64` pages in the system tablespace (on a
 //! 1.0.6-created data dir: `BLOCK1 = 64`, `BLOCK2 = 128`, so pages
-//! 64..191). A pool flush batch is at most 64 pages, one block. The batch
-//! is written to a block and space 0 is fsynced; then the pages go to
-//! their home locations and the data files are fsynced; only then can the
-//! block be reused. Each block has an async mutex held for that whole
-//! sequence (the one deliberate lock-across-I/O), so at most two batches
-//! are in flight, one per block (resolved Q7).
+//! 64..191). A pool flush batch has one block, or both if it has more than 64
+//! pages and the other one is free. The batch is written there and space 0 is
+//! fsynced once; then the pages go to their home locations and the data files
+//! are fsynced; only then can the blocks be reused. Each block has an async
+//! mutex held for that whole sequence (the one deliberate lock-across-I/O),
+//! so at most two batches are in flight (resolved Q7). Who has a block never
+//! waits for the other one.
 //!
 //! If the disk is full, a home write can leave a torn page, also of a page
 //! that was there before, because some file systems never write in place.
@@ -65,8 +66,12 @@ use crate::{
     },
 };
 
-/// Pages per block (`TRX_SYS_DOUBLEWRITE_BLOCK_SIZE`).
+/// How many pages a batch writes to a block (`TRX_SYS_DOUBLEWRITE_BLOCK_SIZE`).
+#[cfg(not(all(test, innodb_shuttle)))]
 pub const DBLWR_BLOCK_SIZE: usize = TRX_SYS_DOUBLEWRITE_BLOCK_SIZE as usize;
+/// So few that small batches need both blocks. They stay at their places.
+#[cfg(all(test, innodb_shuttle))]
+pub const DBLWR_BLOCK_SIZE: usize = 2;
 /// First page of block 1 on a 1.0.6-created system tablespace.
 pub const DBLWR_DEFAULT_BLOCK1: PageNo = 64;
 /// First page of block 2 on a 1.0.6-created system tablespace.
@@ -396,16 +401,26 @@ impl DoubleWrite {
         self.area.contains(id.space_id, id.page_no)
     }
 
-    /// Write `pages` (`n * UNIV_PAGE_SIZE` bytes of stamped page images,
-    /// `n <= 64`) to a free block and fsync space 0. The returned slot
-    /// must be held until the home writes are durable.
-    pub async fn write_block<'a>(
+    /// Writes `pages` (stamped images of `UNIV_PAGE_SIZE` bytes each) to a free
+    /// block, and fsyncs space 0. If they don't fit, those behind them go to the
+    /// other block, with the same fsync, but only if it is free, too: nobody
+    /// waits while they have a block. Otherwise they aren't written.
+    ///
+    /// The first slot has the first [`DBLWR_BLOCK_SIZE`] pages, and a second one
+    /// the next. Hold them until the home writes are durable.
+    pub async fn write_blocks<'a>(
         &'a self,
         fil: &Fil,
         pages: &[u8],
-    ) -> Result<DblwrSlot<'a>, DbErr> {
+    ) -> Result<Vec<DblwrSlot<'a>>, DbErr> {
+        const BLOCK: usize = DBLWR_BLOCK_SIZE * UNIV_PAGE_SIZE;
         assert!(pages.len().is_multiple_of(UNIV_PAGE_SIZE));
-        assert!(pages.len() / UNIV_PAGE_SIZE <= DBLWR_BLOCK_SIZE);
+        assert!(pages.len() <= 2 * BLOCK);
+        let slot = |g, i: usize| DblwrSlot {
+            g,
+            torn: &self.torn[i],
+            first_page: self.blocks()[i],
+        };
         for i in 0..2 {
             if self.torn[i].load(Ordering::Acquire) {
                 let mut g = self.locks[i].lock().await;
@@ -422,11 +437,7 @@ impl DoubleWrite {
                     #[cfg(all(test, innodb_shuttle))]
                     if bug_is_planted(super::shuttle_tests::ONE_BLOCK) {
                         let g = self.locks[0].lock().await;
-                        return Ok(DblwrSlot {
-                            g,
-                            torn: &self.torn[0],
-                            first_page: self.area.block1,
-                        });
+                        return Ok(vec![slot(g, 0)]);
                     }
                     select! {
                         g = self.locks[0].lock() => (g, 0),
@@ -437,13 +448,33 @@ impl DoubleWrite {
         };
         // Of a batch that has failed since then.
         self.write_torn(fil, i, &mut g).await?;
-        let first_page = self.blocks()[i];
-        // If this is dropped, the block can be written in part. Nobody needs
-        // it: the pages of the batch before are durable, and those of this
+        let mut slots = vec![slot(g, i)];
+        if pages.len() > BLOCK
+            && let Ok(mut g) = self.locks[1 - i].try_lock()
+        {
+            self.write_torn(fil, 1 - i, &mut g).await?;
+            slots.push(slot(g, 1 - i));
+        }
+        // If this is dropped, the blocks can be written in part. Nobody needs
+        // them: the pages of the batch before are durable, and those of this
         // one are not written yet.
-        fil.write(SYS_SPACE, first_page, 0, pages).await?;
+        let writes = slots
+            .iter()
+            .zip(pages.chunks(BLOCK))
+            .map(|(s, pages)| fil.write(SYS_SPACE, s.first_page, 0, pages));
+        #[cfg(test)]
+        if is_planted(Plant::SecondBlockLate) {
+            for (i, write) in writes.enumerate() {
+                write.await?;
+                if i == 0 {
+                    fil.flush(SYS_SPACE).await?;
+                }
+            }
+            return Ok(slots);
+        }
+        join_all(writes).await.into_iter().collect::<Result<(), _>>()?;
         fil.flush(SYS_SPACE).await?;
-        Ok(DblwrSlot { g, torn: &self.torn[i], first_page })
+        Ok(slots)
     }
 
     /// Writes the pages again that block `i` keeps, if any. It keeps all of
