@@ -80,7 +80,7 @@ The lock table comes after the list has been released. So step 5 adds nothing to
 after a failed commit. The locks stay until then.
 
 **The log write (7)** can wait, so it isn't a part of the function. The function returns the commit LSN and the transaction has ended. With `flush_log_at_trx_commit=0` nothing is to be written, and the commit is
-over without a future. Otherwise a C call writes the log on its own thread, if it is alone. In Rust, the write stays in an operation that goes on if the
+over without a future. Otherwise a C call writes the log on its own thread, if it is alone or if the write needs no fsync. In Rust, the write stays in an operation that goes on if the
 caller gives up. Its future is small.
 
 The count of the operation from step 1 of the first half doesn't end with the function. It lasts until this write has ended, also if a C call

@@ -23,6 +23,7 @@
 <tr><th>The mutex of the log, of the lock table or of the list of transactions</th><td>A microsecond or a few</td><td>tries for up to 20 microseconds, then sleeps</td></tr>
 <tr><th>A <a href="latches.html">latch</a> on a page</th><td>As long as somebody works on the page, mostly a few microseconds</td><td>tries for up to 20 microseconds, then sleeps, but see <a href="#latch">below</a></td></tr>
 <tr><th>The latch of an index</th><td>Until a split or a merge is done</td><td>sleeps</td></tr>
+<tr><th>A write of the log <a href="log-writer.html#short">without a sync</a></th><td>A few microseconds</td><td>tries for up to 20 microseconds, then sleeps</td></tr>
 <tr><th>A page from the disk, or a sync of the log</th><td>From tens of microseconds to milliseconds</td><td>sleeps</td></tr>
 <tr><th>A <a href="locks.html">lock</a> on a row</th><td>Until another transaction ends</td><td>sleeps</td></tr>
 </tbody></table></div>

@@ -186,6 +186,10 @@ impl IoFile for CountedFile {
         self.inner.path()
     }
 
+    fn runs_here(&self) -> bool {
+        self.inner.runs_here()
+    }
+
     fn read_exact_at(
         &self,
         buf: Vec<u8>,
