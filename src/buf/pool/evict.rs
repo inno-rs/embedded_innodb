@@ -26,7 +26,7 @@ use super::{
     sync::{LockLevel, OrderToken},
     word::LockState,
 };
-use crate::ut::ut0sync::{Mutex, MutexGuard};
+use crate::ut::ut0sync::{MutexGuard, SpinMutex};
 
 /// A page replacement policy.
 ///
@@ -195,7 +195,8 @@ fn too_old_at(
 /// The LRU list with midpoint insertion of 1.0.6 ([`Lru`]).
 #[derive(Debug)]
 pub struct MidpointLru {
-    list: Mutex<Lru>,
+    /// All misses, and hits of pages that are no longer near the head.
+    list: SpinMutex<Lru>,
     /// The list's "old" flags (`bpage->old`), read on hits without the
     /// mutex.
     old: Arc<[AtomicBool]>,
@@ -238,7 +239,7 @@ impl Evictor for MidpointLru {
         let mut list = Lru::new(base.core.len());
         list.set_old_ratio(base.core.tuning.lru_old_ratio());
         let old = list.old_flags();
-        Self { list: Mutex::new(list), old }
+        Self { list: SpinMutex::new(list), old }
     }
 
     /// `buf_LRU_add_block`; a block put at the head records the freed-page

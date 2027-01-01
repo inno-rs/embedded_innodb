@@ -5,7 +5,7 @@
 //! space s:              entries [AtomicU32], one per page of the file, in
 //!                       the doubling segments of vm_space     (Entries)
 //! entry:                0 = not in the pool, else descriptor + 1
-//! evictor:              MidpointLru { Mutex<Lru> } or Clock
+//! evictor:              MidpointLru { SpinMutex<Lru> } or Clock
 //! free:                 Mutex<Vec<DescId>>                    (PoolBase)
 //! ```
 //!
