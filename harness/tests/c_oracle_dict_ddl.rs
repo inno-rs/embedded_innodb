@@ -408,7 +408,7 @@ async fn insert(
         row_insert_for_client(env, &trx, &mut node).await.unwrap();
     }
     trx.commit().await.unwrap();
-    srv.commit_log_write().await.unwrap();
+    srv.count_commit_log_write();
 }
 
 /// DROP TABLE through the API, whose commit deletes the file.

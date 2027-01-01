@@ -117,8 +117,8 @@ fn reencode(page: &[u8], pos: UndoRecPos, c_rec: &[u8], r: &UndoRec<'_>) {
             info_bits: r.info_bits,
             trx_id: r.trx_id,
             roll_ptr: r.roll_ptr,
-            ord_part: vec![true, false, false, false],
-            ord_fields: vec![0],
+            ord_part: &[true, false, false, false],
+            ord_fields: &[0],
         };
         let op = if r.pars.rec_type == TRX_UNDO_DEL_MARK_REC {
             ModifyOp::DelMark
