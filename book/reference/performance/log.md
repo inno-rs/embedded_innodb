@@ -10,6 +10,47 @@ numbers can't be compared with these.
 
 ---
 
+## 2026-12-31 — Both engines with a profile of the same runs (#901)
+
+**What was measured:** `ib_perf1` with this engine and InnoDB 1.0.6, each as usual and with a profile of a run
+([issue #901](https://github.com/inno-rs/inno-rs/issues/901)). Beside them ran this engine with single changes, and with more inlining.
+**Commit:** 0f952fc0, and the changes on top of it.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files in memory (`/tmp`). The load average was between 1.1 and 2.3.
+**Build:** this engine with `--profile release-lto`, and with `capi/build-with-profile.sh`. 1.0.6 with gcc and `-O2`, and with `-O3 -flto` and a profile, both
+with its atomics and its hash index. Both engines learned from the same programs: YCSB with 100 000 rows of 2 fields with 50 bytes and 200 000 operations of each of the workloads A, D, E and F,
+and 20 000 transactions of TPC-C, all with one thread.
+**Method:** six rounds with all programs in random order, one thread on one CPU, 640 000 rows, a pool of 512 MB. All values are medians, with the lowest and the highest.
+For builds with a profile, this entry replaces that of [28 December](#2026-12-28--builds-of-both-engines-901), where 1.0.6 had no atomics.
+
+Rows per second. A `+` marks a change on top of the row before it, all others start from 0f952fc0:
+
+|Build|insert|copy|join|
+|---|---:|---:|---:|
+| this engine, `release-lto` | 383 802 (380 633 to 386 340) | 298 292 (296 748 to 300 008) | 1 122 655 (1 113 630 to 1 124 600) |
+| + an insert through the C API makes no future if it doesn't wait | 387 883 (386 219 to 390 116) | 300 819 (298 015 to 302 911) | 1 124 885 (1 122 061 to 1 136 309) |
+| + the small steps of an insert are inlined | 400 454 (399 800 to 403 488) | 307 689 (305 437 to 309 504) | 1 085 984 (1 079 788 to 1 087 234) |
+| + the rare paths are marked as rare | 405 788 (401 955 to 409 847) | 317 507 (312 892 to 321 468) | 1 149 436 (1 144 809 to 1 153 565) |
+| numbers go straight into the log | 399 188 (396 858 to 400 527) | 307 953 (306 091 to 312 464) | 1 201 149 (1 172 138 to 1 219 545) |
+| + the check of a column number is inlined | 395 408 (393 477 to 399 046) | 309 558 (305 737 to 311 023) | 1 190 522 (1 156 723 to 1 220 920) |
+| inlining threshold 500 | 422 094 (419 115 to 424 358) | 320 717 (319 556 to 322 784) | 1 208 641 (1 198 659 to 1 221 533) |
+| inlining threshold 1 000 | 454 005 (448 388 to 455 135) | 347 435 (342 497 to 348 351) | 1 294 690 (1 278 147 to 1 311 532) |
+| this engine with a profile | 584 029 (581 213 to 584 797) | 467 659 (463 722 to 468 520) | 1 646 479 (1 631 579 to 1 659 665) |
+| 1.0.6, `-O2` | 759 743 (756 707 to 761 866) | 550 622 (547 919 to 553 634) | 1 359 752 (1 349 878 to 1 360 909) |
+| 1.0.6, `-O3 -flto` with a profile | 921 663 (919 318 to 932 824) | 706 606 (704 649 to 711 946) | 2 117 866 (2 100 130 to 2 120 111) |
+
+- **A profile** gives this engine 52 % more inserts, 57 % more copies and 47 % more joins, which is 32 to 36 % less time. 1.0.6 gains 21, 28 and 56 %, from `-O3 -flto` and
+  the profile together.
+- **Beside each other**, with a profile on both sides, this engine needs 1.58 times the time of 1.0.6 for an insert, 1.51 for a copy and 1.29 for a join. Without a profile on either
+  side it is 1.98, 1.85 and 1.21.
+- **The three changes of the insert** bring 5.7 % for inserts, 6.4 % for copies and 2.4 % for joins together. The second one alone makes joins 3 % slower, and the third makes up for that.
+- **The check of a column number** brought nothing, so it wasn't merged. Numbers that go straight into the log brought 3 to 7 %, and are merged as a7dd72f2.
+- **More inlining for all code** (`RUSTFLAGS=-Cllvm-args=-inline-threshold=N`) brings 8 to 10 % with 500, and 15 to 18 % with 1 000. The machine code of the program grows from 8.6 MB
+  to 10.5 and 13.9 MB. With a profile it has 8.1 MB and is faster, so the default stays.
+
+**Not measured:** several threads, larger rows, files on a disk, 1.0.6 with `-O3 -flto` and no profile, and a profile from the workload that is measured.
+
+---
+
 ## 2026-12-31 — Before and after the synchronous core, and 1.0.6 (#1056)
 
 **What was measured:** three versions of this engine and InnoDB 1.0.6, with the workloads whose files fit into memory: `ib_perf1`, single rows in transactions of

@@ -62,33 +62,42 @@ less. The build takes more than twice as long (5 minutes instead of 2, with 8 jo
 busy machine).
 
 If that isn't enough, the compiler can also learn from a run of the engine
-(profile-guided optimisation). That took another 16 to 28 % off the time of
-`release-lto`. There is no profile for it in the repository, because the gain depends on
-the run that the compiler learns from. It should do what your program does. The steps are:
+(profile-guided optimisation). That took another 32 to 36 % off the time of
+`release-lto` for the inserts, copies and joins of `ib_perf1`. There is no profile for it
+in the repository, because the gain depends on the run that the compiler learns from. This
+command builds a library with a profile of our own YCSB and TPC-C programs, and prints
+where it is:
 
 ```sh
 rustup component add llvm-tools
-target=x86_64-unknown-linux-gnu
-# 1. An engine that counts what it does.
-RUSTFLAGS="-Cprofile-generate=$PWD/prof" cargo build -p innodb-capi -p innodb-capi-ctest \
-    --profile release-lto --target $target --target-dir target/pgo-count
-# 2. Let programs with this engine do typical work, and end normally. Link them with
-#    target/pgo-count/$target/release-lto/libinnodb.so. Then:
-"$(rustc --print sysroot)/lib/rustlib/$target/bin/llvm-profdata" merge -o engine.profdata prof/*.profraw
-# 3. The engine that knows what is done often.
-RUSTFLAGS="-Cprofile-use=$PWD/engine.profdata" cargo build -p innodb-capi \
-    --profile release-lto --target $target --target-dir target/pgo
+capi/build-with-profile.sh
 ```
 
-The `--target` keeps the counters out of the build scripts. The program of step 2 needs
-the shared library, because the static one lacks the functions that count. In step 3 both
-are built as usual. After a change of the engine
-or of the compiler, the run has to be repeated. For our numbers, the engine learned from
-the program `ycsb` of `innodb-capi-ctest`: it loaded 100 000 rows, and then ran the
-workloads A, C and D for 10 seconds each with one thread. What we measured was something
-else, searches in another table and `ib_perf1`. All values, also for InnoDB 1.0.6
-built in the same ways, are in the
-[results log](../performance/log.md#2026-12-28--builds-of-both-engines-901).
+It builds the engine twice, and needs a C compiler and Linux. After a change of the
+engine or of the compiler, it has to run again.
+
+A run that does what your program does is better still. Follow the steps of the script for
+that, with your program instead of ours:
+
+1. Build `innodb-capi` with `RUSTFLAGS=-Cprofile-generate`. The `--target` keeps the
+   counters out of the build scripts.
+2. Link your program with that shared library, because the static one lacks the functions
+   that count. Let it do typical work and end normally. `LLVM_PROFILE_FILE` says where the
+   counts go. Put them together with `llvm-profdata merge`.
+3. Build `innodb-capi` again with `RUSTFLAGS=-Cprofile-use=` and the file from step 2.
+
+**Warning:** don't build `innodb-capi-ctest` in the same command. It turns on code for tests
+in the engine (the feature `test-hooks`), and the compiler then ignores the counts of each
+function that differs, for example of the insert of a row. Older versions of this page
+recommended it.
+
+InnoDB 1.0.6 gains from a profile, too. With a profile of the same runs on both sides, this
+engine needs 1.3 to 1.6 times the time of 1.0.6 for these three. All values are in the
+[results log](../performance/log.md#2026-12-31--both-engines-with-a-profile-of-the-same-runs-901).
+
+If you can't record a profile, `RUSTFLAGS=-Cllvm-args=-inline-threshold=1000` with
+`release-lto` lets the compiler inline more. `ib_perf1` did 15 to 18 % more rows per second
+with it, but the machine code grew by 62 %, from 8.6 to 13.9 MB.
 
 ## Execution model
 
