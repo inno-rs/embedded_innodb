@@ -165,6 +165,32 @@ static void read_all(const char* what, ib_tpl_t t)
 	}
 }
 
+/* Each way to write a number, on each column of a number or a VARCHAR, over a
+longer value, a number or SQL NULL: the error, and what is stored. */
+static void write_all(ib_tpl_t t)
+{
+	int i, n = ib_tuple_get_n_user_cols(t), before;
+	P("-- write all\n");
+	for (i = 0; i < n; i++) {
+		ib_col_meta_t m;
+		ib_col_get_meta(t, i, &m);
+		if (m.type != IB_INT && m.type != IB_FLOAT && m.type != IB_DOUBLE
+		    && m.type != IB_VARCHAR) continue;
+		for (before = 0; before < 3; before++) {
+#define W(name, val) do { \
+	if (before == 0) ib_col_set_value(t, i, NULL, IB_SQL_NULL); \
+	if (before == 1) ib_col_set_value(t, i, "abcdefgh", m.type == IB_VARCHAR ? 8 : m.type_len); \
+	P("col %d " #name " %s ", i, ib_strerror(ib_tuple_write_##name(t, i, val))); \
+	hex(ib_col_get_value(t, i), ib_col_get_len(t, i)); P("\n"); \
+} while (0)
+			W(i8, -3); W(u8, 200); W(i16, -300); W(u16, 60000);
+			W(i32, -70000); W(u32, 4000000000u); W(i64, -5000000000ll); W(u64, ~0ull);
+			W(float, 1.25f); W(double, -2.5);
+#undef W
+		}
+	}
+}
+
 static ib_id_t create_t2(void)
 {
 	ib_tbl_sch_t s; ib_idx_sch_t i; ib_id_t id = 0; ib_trx_t t;
@@ -243,6 +269,7 @@ static void t_tuple_types(void)
 	P("copy vc len2 -> %lu\n", (unsigned long) ib_col_copy_value(r, 3, buf, 2));
 	P("copy NULL a -> %ld\n", (long) ib_col_copy_value(r, 0, buf, 4) == (long) IB_SQL_NULL ? -1L : 0L);
 	read_all("with values", r);
+	write_all(r);
 	n = ib_tuple_get_n_user_cols(r);
 	E("set sys col n_user", ib_col_set_value(r, n, "abcdef", 6));
 	E("set sys col n_user NULL", ib_col_set_value(r, n, NULL, IB_SQL_NULL));

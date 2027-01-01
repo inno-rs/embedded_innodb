@@ -137,6 +137,20 @@ impl Field {
         }
     }
 
+    /// [`Self::set`] for the bytes of a number.
+    #[inline]
+    fn set_number<const N: usize>(&mut self, v: [u8; N]) {
+        self.is_null = false;
+        if let Buf::Short(b) = &mut self.buf
+            && let Some(to) = b.first_chunk_mut()
+        {
+            *to = v;
+            self.short_len = N as u8;
+        } else {
+            self.set_new(&v);
+        }
+    }
+
     /// Stores `v`, and frees the buffer of the value before.
     fn set_new(&mut self, v: &[u8]) {
         self.buf = if v.len() <= Tuple::SHORT_MAX {
@@ -225,7 +239,7 @@ pub struct Tuple {
 }
 
 macro_rules! int_accessors {
-    ($( $read:ident, $try_read:ident, $write:ident, $t:ty, $signed:expr; )+) => {
+    ($( $read:ident, $try_read:ident, $write:ident, $try_write:ident, $t:ty, $signed:expr; )+) => {
         $(
             #[doc = concat!("[`Self::", stringify!($read), "`], with `None` for an error.")]
             #[doc(hidden)]
@@ -265,7 +279,33 @@ macro_rules! int_accessors {
                 "`DB_DATA_MISMATCH` unless the column is an INT of this width."
             )]
             pub fn $write(&mut self, col: usize, val: $t) -> Result<()> {
+                if self.$try_write(col, val) {
+                    return Ok(());
+                }
                 self.col_set_value(col, Some(&val.to_ne_bytes()))
+            }
+
+            #[doc = concat!("[`Self::", stringify!($write), "`] if the column is ",
+                "an INT of this width. If not, nothing has changed, and it ",
+                "returns `false`.")]
+            #[doc(hidden)]
+            #[inline]
+            pub fn $try_write(&mut self, col: usize, val: $t) -> bool {
+                let mut be = val.to_be_bytes();
+                let (Some(m), Some(f)) =
+                    (self.cols.get(col), self.fields.get_mut(col))
+                else {
+                    return false;
+                };
+                if m.col_type != ColType::Int || m.type_len as usize != be.len() {
+                    return false;
+                }
+                // As in `col_set_value`.
+                if m.attr.contains(ColAttr::UNSIGNED) {
+                    be[0] ^= 0x80;
+                }
+                f.set_number(be);
+                true
             }
         )+
     };
@@ -521,22 +561,14 @@ impl Tuple {
     }
 
     int_accessors! {
-        read_i8, try_read_i8, write_i8, i8, true;
-        read_u8, try_read_u8, write_u8, u8, false;
-        read_i16, try_read_i16, write_i16, i16, true;
-        read_u16, try_read_u16, write_u16, u16, false;
-        read_i32, try_read_i32, write_i32, i32, true;
-        read_u32, try_read_u32, write_u32, u32, false;
-        read_i64, try_read_i64, write_i64, i64, true;
-        read_u64, try_read_u64, write_u64, u64, false;
-    }
-
-    fn check_type(&self, col: usize, t: ColType) -> Result<()> {
-        self.check_col(col)?;
-        if self.cols[col].col_type != t {
-            return Err(Error::new(DbErr::DataMismatch));
-        }
-        Ok(())
+        read_i8, try_read_i8, write_i8, try_write_i8, i8, true;
+        read_u8, try_read_u8, write_u8, try_write_u8, u8, false;
+        read_i16, try_read_i16, write_i16, try_write_i16, i16, true;
+        read_u16, try_read_u16, write_u16, try_write_u16, u16, false;
+        read_i32, try_read_i32, write_i32, try_write_i32, i32, true;
+        read_u32, try_read_u32, write_u32, try_write_u32, u32, false;
+        read_i64, try_read_i64, write_i64, try_write_i64, i64, true;
+        read_u64, try_read_u64, write_u64, try_write_u64, u64, false;
     }
 
     /// `ib_tuple_read_float`. `DB_DATA_MISMATCH` unless the column is
@@ -587,15 +619,50 @@ impl Tuple {
     /// `ib_tuple_write_float`. `DB_DATA_MISMATCH` unless the column is
     /// FLOAT.
     pub fn write_float(&mut self, col: usize, val: f32) -> Result<()> {
-        self.check_type(col, ColType::Float)?;
-        self.col_set_value(col, Some(&val.to_ne_bytes()))
+        match self.try_write_float(col, val) {
+            true => Ok(()),
+            false => Err(self.type_error(col)),
+        }
+    }
+
+    /// [`Self::write_float`], with `false` for an error.
+    #[doc(hidden)]
+    #[inline]
+    pub fn try_write_float(&mut self, col: usize, val: f32) -> bool {
+        self.try_write_bytes(col, ColType::Float, val.to_le_bytes())
     }
 
     /// `ib_tuple_write_double`. `DB_DATA_MISMATCH` unless the column is
     /// DOUBLE.
     pub fn write_double(&mut self, col: usize, val: f64) -> Result<()> {
-        self.check_type(col, ColType::Double)?;
-        self.col_set_value(col, Some(&val.to_ne_bytes()))
+        match self.try_write_double(col, val) {
+            true => Ok(()),
+            false => Err(self.type_error(col)),
+        }
+    }
+
+    /// [`Self::write_double`], with `false` for an error.
+    #[doc(hidden)]
+    #[inline]
+    pub fn try_write_double(&mut self, col: usize, val: f64) -> bool {
+        self.try_write_bytes(col, ColType::Double, val.to_le_bytes())
+    }
+
+    /// Stores the value of a column of type `t`, which has `N` bytes.
+    #[inline]
+    fn try_write_bytes<const N: usize>(
+        &mut self,
+        col: usize,
+        t: ColType,
+        v: [u8; N],
+    ) -> bool {
+        match (self.cols.get(col), self.fields.get_mut(col)) {
+            (Some(m), Some(f)) if m.col_type == t => {
+                f.set_number(v);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// `ib_tuple_clear`: resets every field to SQL NULL. In C this returns
