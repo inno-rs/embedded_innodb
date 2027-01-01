@@ -123,8 +123,7 @@ impl From<FilAddr> for StoredAddr {
 /// `MLOG_2BYTES`.
 impl HeaderField for StoredAddr {
     fn write_to<W: PageWrite>(self, w: &mut W, off: usize) {
-        w.write_u32(off + FIL_ADDR_PAGE, self.page_no.get());
-        w.write_u16(off + FIL_ADDR_BYTE, self.byte_off.get());
+        w.write_addr(off, self.page_no.get(), self.byte_off.get());
     }
 }
 

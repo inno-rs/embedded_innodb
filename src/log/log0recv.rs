@@ -561,6 +561,33 @@ pub(crate) fn encode_number(
     mach_push_compressed(out, value);
 }
 
+/// The same as [`encode_number`] of the page number of a file address, and then
+/// of its offset.
+pub(crate) fn encode_addr(
+    out: &mut Vec<u8>,
+    page: PageId,
+    offset: usize,
+    page_no: u32,
+    byte_off: u16,
+) {
+    let mut b = [0; 40];
+    b[0] = MlogType::MLog4Bytes as u8;
+    let mut n = 1;
+    n += mach_write_compressed(&mut b[n..], page.space_id);
+    n += mach_write_compressed(&mut b[n..], page.page_no);
+    let same = 1..n;
+    b[n..n + 2].copy_from_slice(&(offset as u16).to_be_bytes());
+    n += 2;
+    n += mach_write_compressed(&mut b[n..], page_no);
+    b[n] = MlogType::MLog2Bytes as u8;
+    b.copy_within(same.clone(), n + 1);
+    n += 1 + same.len();
+    b[n..n + 2].copy_from_slice(&(offset as u16 + 4).to_be_bytes());
+    n += 2;
+    n += mach_write_compressed(&mut b[n..], byte_off.into());
+    push_numbers(out, &b, n);
+}
+
 /// The same for an [`EightBytes`](MlogBody::EightBytes).
 pub(crate) fn encode_eight_bytes(
     out: &mut Vec<u8>,
