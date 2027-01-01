@@ -66,6 +66,85 @@ Rows per second of the four commits. With fixed addresses, each run was started 
 
 ---
 
+## 2026-12-31 — Data larger than memory, before and after the synchronous core, and 1.0.6 (#1056)
+
+**What was measured:** reading and changing tables of more than ten times the buffer pool on an SSD, with two versions of this engine and with InnoDB 1.0.6.
+**Commit:** before is 41e33249, the last version before the [synchronous core](../steps.html) ([pull request #1055](https://github.com/inno-rs/inno-rs/pull/1055)). Now is
+7b224558, which has the synchronous core and everything that was merged after it until the evening of 31 December.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files on an NVMe SSD with ext4. A sync took 2.7 ms in the middle. Nothing else was measured or built.
+**Build:** the release profile for this engine, and 1.0.6 with gcc and `-O2`, with its atomics.
+**Method:** `benches/large_data.py` with three versions instead of two, and `capi/ctest/c/large_data.c`, the same C program linked with each library. 3 rounds with 11 cases each, 99 runs, and none
+of them failed. In each case the versions ran in random order, and each run began with an empty pool. After each case all three had found the same rows. This entry replaces no older one.
+
+- **Tables:** 2 500 000 rows of about 1 KB in each. `seq` was filled in the order of the primary key (2.8 GB) and `rnd` in random order (4.5 GB). With the secondary index, it is 10.7 GB for each version. They were filled with a
+  pool of 8 GB. 41e33249 got a copy of the files that 7b224558 had filled, and 1.0.6 filled its own. So this entry has no times for the filling.
+- **Settings:** a pool of 256 MB, two log files of 256 MB, a log buffer of 8 MB, `O_DIRECT`, a sync of the log at each commit, and `io_capacity=20000`. On 28 December that was the best of six settings for
+  1.0.6, and it wasn't tuned again. The rest were defaults.
+
+Rows per second, medians with the lowest and the highest. The last two columns are the medians of the quotients within a round:
+
+|Case|Threads|1.0.6|before|now|now / before|now / 1.0.6|
+|---|---:|---:|---:|---:|---:|---:|
+| scan of `seq` | 1 | 216 910 (215 709 to 222 281) | 435 684 (431 496 to 437 522) | 799 770 (790 264 to 825 110) | 1.83 (1.81 to 1.91) | 3.71 (3.64 to 3.71) |
+| scan of `rnd` | 1 | 61 957 (60 681 to 62 217) | 307 514 (305 073 to 311 594) | 573 306 (555 426 to 574 092) | 1.84 (1.82 to 1.87) | 9.21 (8.96 to 9.46) |
+| whole rows by an index in random order | 1 | 6 280 (6 155 to 6 282) | 28 091 (27 790 to 28 190) | 49 351 (49 332 to 49 685) | 1.76 (1.76 to 1.78) | 7.91 (7.86 to 8.01) |
+| lookups | 1 | 5 626 (5 624 to 5 639) | 5 454 (5 406 to 5 482) | 7 260 (7 222 to 7 410) | 1.34 (1.33 to 1.35) | 1.29 (1.28 to 1.32) |
+| lookups | 8 | 32 698 (32 686 to 32 757) | 36 079 (35 841 to 36 116) | 43 218 (41 921 to 43 574) | 1.20 (1.17 to 1.21) | 1.32 (1.28 to 1.33) |
+| lookups | 32 | 33 523 (32 947 to 34 866) | 82 306 (80 868 to 82 906) | 93 986 (92 182 to 94 463) | 1.14 (1.14 to 1.14) | 2.75 (2.70 to 2.87) |
+| half lookups, half updates | 1 | 627 (617 to 629) | 619 (575 to 628) | 639 (489 to 648) | 1.03 (0.79 to 1.11) | 1.02 (0.79 to 1.03) |
+| half lookups, half updates | 8 | 2 500 (2 498 to 2 514) | 2 466 (2 434 to 2 507) | 2 513 (2 488 to 2 534) | 1.02 (1.00 to 1.03) | 1.00 (0.99 to 1.01) |
+| half lookups, half updates | 32 | 6 525 (4 455 to 6 563) | 5 258 (2 876 to 5 928) | 6 551 (6 497 to 6 662) | 1.25 (1.10 to 2.32) | 1.00 (1.00 to 1.50) |
+| inserts in random order | 1 | 2 838 (2 650 to 3 218) | 2 131 (2 068 to 2 399) | 2 383 (2 299 to 2 953) | 1.08 (0.99 to 1.43) | 0.81 (0.74 to 1.11) |
+| inserts in random order | 8 | 3 139 (2 904 to 4 693) | 2 629 (2 303 to 4 823) | 3 285 (2 575 to 3 611) | 1.12 (0.68 to 1.37) | 1.13 (0.55 to 1.15) |
+
+CPU time of the whole process, µs per row:
+
+|Case|Threads|1.0.6|before|now|
+|---|---:|---:|---:|---:|
+| scan of `seq` | 1 | 7.8 (7.8 to 7.9) | 9.0 (9.0 to 9.0) | 6.6 (6.6 to 6.7) |
+| scan of `rnd` | 1 | 8.2 (8.2 to 8.3) | 12.4 (12.3 to 12.5) | 9.2 (9.1 to 9.3) |
+| whole rows by an index in random order | 1 | 81.9 (81.7 to 82.4) | 121.0 (120.8 to 121.9) | 90.9 (90.8 to 91.2) |
+| lookups | 1 | 91.5 (91.4 to 91.6) | 97.3 (96.6 to 98.2) | 59.9 (58.1 to 60.6) |
+| lookups | 8 | 139.3 (139.1 to 139.6) | 117.8 (117.7 to 120.3) | 82.4 (82.1 to 90.4) |
+| lookups | 32 | 753.7 (742.6 to 777.6) | 174.1 (173.4 to 179.8) | 137.0 (134.3 to 137.4) |
+| half lookups, half updates | 1 | 177.9 (176.1 to 178.9) | 163.5 (160.9 to 169.4) | 119.9 (118.8 to 122.9) |
+| half lookups, half updates | 8 | 225.7 (225.2 to 227.7) | 239.7 (239.1 to 241.6) | 198.6 (196.9 to 227.0) |
+| half lookups, half updates | 32 | 602.8 (593.7 to 610.3) | 264.1 (262.9 to 266.8) | 226.1 (210.3 to 231.8) |
+| inserts in random order | 1 | 198.2 (197.9 to 200.6) | 219.8 (219.6 to 221.9) | 188.6 (175.3 to 203.1) |
+| inserts in random order | 8 | 393.9 (386.7 to 396.6) | 285.1 (280.1 to 291.2) | 245.4 (239.6 to 245.9) |
+
+Time of single operations in µs, medians of the rounds:
+
+|Case|Threads|half of them, 1.0.6|half of them, before|half of them, now|99 %, 1.0.6|99 %, before|99 %, now|
+|---|---:|---:|---:|---:|---:|---:|---:|
+| lookups | 1 | 176 | 184 | 143 | 369 | 377 | 188 |
+| lookups | 8 | 238 | 217 | 184 | 524 | 475 | 303 |
+| lookups | 32 | 885 | 369 | 336 | 2 359 | 868 | 721 |
+| half lookups, half updates | 1 | 2 490 | 2 556 | 2 556 | 4 194 | 3 277 | 3 211 |
+| half lookups, half updates | 8 | 3 736 | 3 736 | 3 932 | 14 418 | 11 796 | 11 272 |
+| half lookups, half updates | 32 | 4 456 | 4 719 | 4 325 | 22 544 | 33 554 | 18 874 |
+| inserts in random order | 1 | 172 | 188 | 152 | 3 408 | 4 981 | 4 325 |
+| inserts in random order | 8 | 688 | 786 | 336 | 46 137 | 42 992 | 62 915 |
+
+- **Reading is faster** than before in all six cases, and the ranges don't overlap: scans 1.8 times, whole rows by an index 1.8 times, and lookups 1.34, 1.20 and 1.14 times with 1, 8 and 32 threads. It is also faster than
+  in 1.0.6 in all six. Before, 1.0.6 was 3 % ahead for lookups with one thread.
+- **CPU time** is lower than before in all eleven cases. Beside 1.0.6 it is higher in two, the scan of `rnd` by 12 % and whole rows by an index by 11 %.
+- **Updates** are equal in all three versions with 1 and 8 threads, because nearly all the time goes into the sync.
+- **Updates with 32 threads are open.** By chance, 7b224558 was the first of the three in all rounds. So there were four more pairs without 1.0.6, in which the two versions took turns to go first. The disk was slow
+  then: 7b224558 had 2 926, 3 260, 3 501 and 3 196 rows a second, and 41e33249 had 3 022, 3 056, 3 245 and 2 898. That is 5 % more on average, too little to count.
+- **Inserts in random order are open, too.** The ranges overlap. The runs follow the disk, not the version.
+- **The disk was slow in 15 of the 99 runs:** more than a tenth of their seconds had flushes of over 4 ms on average. 14 of them are inserts in random order, and one is an update run of 41e33249 with 32 threads.
+- **Up to about 5 %** can come from the place of the code in the program alone. That was seen in [another measurement](#2026-12-31--how-exact-a-comparison-of-two-programs-is-901), with one thread and everything in memory. So a difference of that size says nothing
+  about the engine, even if the ranges don't overlap.
+- **The older entry** about [data larger than memory](#2026-12-28--data-larger-than-memory-beside-106-901) can't be compared with this one line by line. It is from another day, and 1.0.6 had no atomics there.
+
+**Not known:** why 7b224558 reads about 6 % less from the disk for the same lookups. Another measurement found that it loses about 17 % of the reads with 32 threads and a pool smaller than the data since
+d9ce3a1c, which finds pages by a hint. How much that is here wasn't measured.
+
+**Not measured:** filling, inserts in rising order, the effect of each single commit, other settings, and other disks.
+
+---
+
 ## 2026-12-31 — Both engines with a profile of the same runs (#901)
 
 **What was measured:** `ib_perf1` with this engine and InnoDB 1.0.6, each as usual and with a profile of a run

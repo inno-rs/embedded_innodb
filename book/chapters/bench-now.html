@@ -87,7 +87,7 @@
 
 <h2>Where it doesn't hold</h2>
 <ul>
-<li><strong>With a real disk.</strong> A sync takes far longer than all that is compared here. How the two engines do with <a href="bench-original.html#disk">large tables on an SSD</a> was measured before the change, and not again yet.</li>
+<li><strong>With a real disk.</strong> A sync takes far longer than all that is compared here. How the two engines do with <a href="bench-original.html#disk">large tables on an SSD</a> was measured before the change, and <a href="bench-disk.html">once more after it</a>.</li>
 <li><strong>With more than 32 threads.</strong> We haven't tried that here.</li>
 <li><strong>The join with many threads</strong>, and YCSB A and short scans. Even after 25 rounds, a difference of 3% or less can't be seen there. With 32 threads, the join did between 4.4 and 7.9 million rows a second.</li>
 </ul>

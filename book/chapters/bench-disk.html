@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>And when the data is on a disk? | InnoDB, page by page</title>
+<meta name="description" content="Tables of ten times the pool on an SSD, with the engine before its work was cut into steps, with the engine of today, and with InnoDB 1.0.6: reading is faster, and writing waits for the disk.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>And when the data is on a disk?</h1>
+<p class="lead">The page before this one has all files in memory. Here the tables are more than ten times as large as the pool, they are on an SSD, and each commit waits until its log is there. What is left of the differences then?</p>
+<p><strong>The answer:</strong> reading is faster than before the engine was rebuilt, 1.1 to 1.9 times, and it is faster than in InnoDB 1.0.6 in everything that we tried. Updates with one and eight threads are equally fast in all three versions, because they wait for the disk. For the other writes we can't say who is ahead.</p>
+<p>“Before” is the last version before the work of the engine was cut into <a href="steps.html">steps that never wait</a>. “Now” is the engine of 31 December 2026, with that change and everything that came after it.</p>
+
+<h2>Reading</h2>
+<div class="table"><table>
+<thead><tr><th>Rows per second</th><th>Threads</th><th>1.0.6</th><th>before</th><th>now</th><th>now beside before</th></tr></thead>
+<tbody>
+<tr><th>Scan of a table that was filled in key order</th><td>1</td><td>216,910</td><td>435,684</td><td>799,770</td><td>1.8 times</td></tr>
+<tr><th>Scan of a table that was filled in random order</th><td>1</td><td>61,957</td><td>307,514</td><td>573,306</td><td>1.9 times</td></tr>
+<tr><th>Whole rows by an index in random order</th><td>1</td><td>6,280</td><td>28,091</td><td>49,351</td><td>1.8 times</td></tr>
+<tr><th>Lookups of single rows</th><td>1</td><td>5,626</td><td>5,454</td><td>7,260</td><td>1.3 times</td></tr>
+<tr><th>Lookups of single rows</th><td>8</td><td>32,698</td><td>36,079</td><td>43,218</td><td>1.2 times</td></tr>
+<tr><th>Lookups of single rows</th><td>32</td><td>33,523</td><td>82,306</td><td>93,986</td><td>1.1 times</td></tr>
+</tbody></table></div>
+<p>The rounds were close together, and in no row do the ranges of the three versions overlap.</p>
+<p><strong>A single lookup</strong> with one thread used to take 184 microseconds, and now it takes 143. In the original it is 176. Roughly 80 to 90 microseconds of that are spent waiting for the disk, in all three. What we can change is the rest. The processors work 60 microseconds for each row now, where it was 97.</p>
+<p><strong>Scans</strong> and the index have gained the most. They read <a href="read-ahead.html">the next pages ahead</a>, so they wait less for the disk, and what they compute matters more. The original still computes a little less for two of them: 11 to 12 percent for the table in random order and for the rows by an index.</p>
+<p><strong>With 32 threads</strong>, the original does hardly more lookups than with eight. This engine does more than twice as many.</p>
+
+<h2>Writing</h2>
+<p>Here the rounds were far apart, so the table shows the lowest and the highest of them, too.</p>
+<div class="table"><table>
+<thead><tr><th>Rows per second</th><th>Threads</th><th>1.0.6</th><th>before</th><th>now</th></tr></thead>
+<tbody>
+<tr><th>Half lookups, half updates</th><td>1</td><td>627<br>617 to 629</td><td>619<br>575 to 628</td><td>639<br>489 to 648</td></tr>
+<tr><th>Half lookups, half updates</th><td>8</td><td>2,500<br>2,498 to 2,514</td><td>2,466<br>2,434 to 2,507</td><td>2,513<br>2,488 to 2,534</td></tr>
+<tr><th>Half lookups, half updates</th><td>32</td><td>6,525<br>4,455 to 6,563</td><td>5,258<br>2,876 to 5,928</td><td>6,551<br>6,497 to 6,662</td></tr>
+<tr><th>Inserts in random order</th><td>1</td><td>2,838<br>2,650 to 3,218</td><td>2,131<br>2,068 to 2,399</td><td>2,383<br>2,299 to 2,953</td></tr>
+<tr><th>Inserts in random order</th><td>8</td><td>3,139<br>2,904 to 4,693</td><td>2,629<br>2,303 to 4,823</td><td>3,285<br>2,575 to 3,611</td></tr>
+</tbody></table></div>
+<p><strong>Updates with one and eight threads</strong> are a draw. Each commit waits for a sync, and next to that, everything else is small. This engine computes less for each row than before, but nobody notices it here.</p>
+
+<h3 id="open">What is still open</h3>
+<p><strong>Updates with 32 threads.</strong> The table looks as if the engine had become faster. But by chance, the engine of now ran first in all three rounds, and the disk may have been in a better mood for it. So we ran four more pairs, in which the two versions took turns to go first. The disk was slow all the time then, and both did only about 3,000 rows a second. The engine of now had 5 percent more on average, which is too little to count.</p>
+<p><strong>Inserts in random order.</strong> The speed follows the disk and not the version. An SSD has <a href="performance/benchmarking.html#the-two-states-of-an-ssd">two states</a>, and in the slow one each flush takes about three times as long. Nearly all runs with a slow disk were inserts. In one round one version was lucky, and in the next round another.</p>
+
+<h2 id="measured">How it was measured</h2>
+<p>This was measured in the evening of 31 December 2026, and nothing else ran on the machine. <a href="https://github.com/inno-rs/inno-rs/commit/41e33249">Before</a> and <a href="https://github.com/inno-rs/inno-rs/commit/7b224558">now</a> are these two commits, and the original is built with its atomic instructions. There were three rounds. In each of them, the versions took turns in random order, and each run began with an empty pool. The numbers are medians. All versions found the same rows.</p>
+<ul>
+<li><strong>The tables</strong> have 2.5 million rows of about 1 KB each. One was filled in key order and has 2.8 GB. The other one was filled in random order and has 4.5 GB.</li>
+<li><strong>The settings</strong> were the same for all: a pool of 256 MB, two log files of 256 MB, and files that go past the cache of Linux. The speed for writing pages was the best of six that we had tried with the original on 28 December.</li>
+<li><strong>The program</strong> is <a href="https://github.com/inno-rs/inno-rs/blob/main/capi/ctest/c/large_data.c">the same C program</a> as in <a href="bench-original.html#disk">the older measurement</a>. But that was another day, and the original had no atomic instructions there. So don't compare the numbers of the two pages.</li>
+</ul>
+
+<h2>Where it doesn't hold</h2>
+<ul>
+<li><strong>Differences of up to about 5 percent.</strong> If some code only moves to another place in the program, a run can already get that much faster or slower. We saw that in <a href="performance/log.html#2026-12-31--how-exact-a-comparison-of-two-programs-is-901">another measurement</a>, with one thread and everything in memory. So a small lead says nothing about the engine.</li>
+<li><strong>One single change.</strong> There are 111 commits between before and now. We have only measured all of them together, so we don't know what each of them has brought.</li>
+<li><strong>Other work.</strong> We haven't measured how long it takes to fill a table, or to insert in key order, with these versions.</li>
+<li><strong>Another disk.</strong> If each page takes longer, all three wait more, and what they compute matters less.</li>
+</ul>
+
+<p class="more">All ranges, the processor time and the times of single operations are in <a href="performance/log.html#2026-12-31--data-larger-than-memory-before-and-after-the-synchronous-core-and-106-1056">this entry of the results log</a>. How to run the comparison is in <a href="performance/benchmarking.html">Benchmarking</a> in the reference.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
