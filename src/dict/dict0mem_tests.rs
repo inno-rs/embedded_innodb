@@ -364,8 +364,10 @@ mod tests {
         assert_eq!(t.id, 11);
         assert_eq!(t.indexes[0].table_name, "db/t3");
 
+        assert!(!t.shared.is_gone());
         let removed = sys.table_remove_from_cache(11).unwrap();
         assert_eq!(removed.name, "db/t3");
+        assert!(t.shared.is_gone());
         assert!(sys.table_check_if_in_cache(b"db/t3").is_none());
         assert_eq!(sys.n_tables(), 1);
         assert_eq!(

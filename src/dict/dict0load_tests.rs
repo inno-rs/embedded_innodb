@@ -820,13 +820,14 @@ mod tests {
                 if load.as_mut().poll(&mut cx).is_ready() {
                     let t = sys.table_get_on_id_in_cache(13).unwrap();
                     assert_eq!(t.indexes.len(), 3);
+                    assert!(!t.shared.is_gone());
                     // Its indexes and constraints were read meanwhile.
                     assert!(began > 5, "{began}");
                     return;
                 }
-                began += usize::from(
-                    sys.table_check_if_in_cache(b"db/t1").is_some(),
-                );
+                let half = sys.table_check_if_in_cache(b"db/t1");
+                began += usize::from(half.is_some());
+                assert!(half.is_none_or(|t| t.shared.is_gone()));
                 assert!(sys.table_get_on_id_in_cache(13).is_none());
             }
             drop(load);

@@ -122,7 +122,11 @@ pub(crate) struct Loading<'a> {
 impl Loading<'_> {
     /// Shows the table to everybody.
     pub(crate) fn finish(self) {
-        self.sys.cache().loading.retain(|id| *id != self.id);
+        let mut c = self.sys.cache();
+        c.loading.retain(|id| *id != self.id);
+        if let Some(t) = c.tables.get(&self.id) {
+            t.shared.set_gone(t.dropped);
+        }
     }
 }
 
@@ -613,6 +617,7 @@ impl DictSys {
         let mut c = self.cache();
         let table = Self::table_add_locked(&mut c, table)?;
         c.loading.push(table.id);
+        table.shared.set_gone(true);
         Ok((table.clone(), Loading { sys: self, id: table.id }))
     }
 
@@ -659,7 +664,15 @@ impl DictSys {
             is_loading && !is_planted(Plant::HalfLoadedTableFound);
         #[cfg(all(test, innodb_shuttle))]
         let is_loading = is_loading && !bug_is_planted(HALF_LOADED_FOUND);
-        if is_loading { None } else { c.tables.get(&id).cloned() }
+        let t = if is_loading { None } else { c.tables.get(&id).cloned() };
+        #[cfg(test)]
+        if let Some(t) = &t
+            && !c.loading.contains(&id)
+            && !is_planted(Plant::HalfLoadedTableStays)
+        {
+            assert_eq!(t.shared.is_gone(), t.dropped, "the mark of {id}");
+        }
+        t
     }
 
     /// Finds a cached table and counts a handle of it, in one step and without
@@ -789,6 +802,7 @@ impl DictSys {
         let mut t = (**t).clone();
         Self::forget_name_and_foreigns(&mut c, &t);
         t.dropped = true;
+        t.shared.set_gone(true);
         t.foreign_list.clear();
         t.referenced_list.clear();
         c.tables.insert(table_id, Arc::new(t));
@@ -1033,6 +1047,7 @@ impl DictSys {
     ) -> DictResult<Arc<DictTable>> {
         let mut c = self.cache();
         let t = c.tables.remove(&table_id).ok_or(DictErr::TableNotFound)?;
+        t.shared.set_gone(true);
         Self::forget_name_and_foreigns(&mut c, &t);
         c.lru.retain(|&id| id != table_id);
         Ok(t)
@@ -1081,9 +1096,13 @@ impl DictSys {
         let mut c = self.cache();
         for id in ids {
             let Some(old) = c.tables.get(id) else { continue };
-            let Some(t) = new.tables.get_mut(id) else { continue };
+            let Some(t) = new.tables.get_mut(id) else {
+                old.shared.set_gone(true);
+                continue;
+            };
             let t = Arc::make_mut(t);
             t.shared = old.shared.clone();
+            t.shared.set_gone(t.dropped);
             for i in &mut t.indexes {
                 if let Some(old) = old.index_on_id(i.id) {
                     let i = Arc::make_mut(i);

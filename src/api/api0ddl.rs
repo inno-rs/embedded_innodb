@@ -60,7 +60,11 @@ pub(crate) fn check_is_there(
     id: u64,
     table: &TableShared,
 ) -> Result<()> {
-    let id = table.truncated_id().unwrap_or(id);
+    let id = match table.truncated_id() {
+        None if !table.is_gone() => return Ok(()),
+        None => id,
+        Some(new) => new,
+    };
     match srv.dict.table_get_on_id_in_cache(id) {
         Some(t) if !t.dropped => Ok(()),
         _ => Err(Error::new(DbErr::TableNotFound)),
