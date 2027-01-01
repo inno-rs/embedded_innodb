@@ -483,6 +483,15 @@ impl Trx {
         }
     }
 
+    /// Runs `f`, a part of a statement that isn't in a [`Finish`]. If it
+    /// panics, the transaction can't go on, as after a panic in one.
+    pub(crate) fn run_part<T>(&self, f: impl FnOnce() -> T) -> T {
+        let half_done = HalfDone(Some(self));
+        let r = f();
+        std::mem::forget(half_done);
+        r
+    }
+
     /// Whether the caller of an operation has dropped it, and a task still
     /// finishes it.
     pub(crate) fn is_abandoned(&self) -> bool {

@@ -208,6 +208,25 @@ impl InsNode {
             row_id: None,
         }
     }
+
+    /// The node of a statement of `trx_id` that has inserted `row` into the
+    /// indexes before `index_pos` ([`row_try_insert`]).
+    pub(crate) fn rest(
+        table: Arc<RowTable>,
+        row: DTuple,
+        index_pos: usize,
+        trx_id: u64,
+    ) -> Self {
+        InsNode {
+            table,
+            row,
+            state: InsState::InsertEntries,
+            index_pos,
+            step: EntryStep::New,
+            trx_id,
+            row_id: None,
+        }
+    }
 }
 
 /// `row_ins_dupl_error_with_rec`: would inserting `entry` violate the
@@ -453,6 +472,9 @@ async fn position_on_entry(
 
 /// The mini-transaction of [`index_entry_low`], with the undo record. The
 /// insert buffer can take the entry of a secondary index.
+///
+/// With [`RowTrx::only_now`], it is [`Low::Fail`] if it meets a split that is
+/// still to be finished, because that can have to wait.
 #[allow(clippy::too_many_arguments)]
 fn index_entry_step<IO: BtrIo + ?Sized>(
     io: &mut IO,
@@ -488,6 +510,9 @@ fn index_entry_step<IO: BtrIo + ?Sized>(
     let trx_id = BtrTrx::<IO>::trx_id(rt);
     if modify && mode == BTR_MODIFY_SPLIT {
         // An update can also merge pages.
+        return Ok(Low::Fail);
+    }
+    if rt.only_now && cur.split.is_some() {
         return Ok(Low::Fail);
     }
     if modify {
@@ -733,6 +758,17 @@ pub async fn row_insert_for_client(
     trx.start_if_not_started().await?;
     let savept = trx.savept_take();
     node.state = InsState::SetIxLock;
+    row_insert_from(env, trx, node, savept).await
+}
+
+/// [`row_insert_for_client`] from where `node` is. `savept` is from before the
+/// statement.
+pub(crate) async fn row_insert_from(
+    env: &RowEnv,
+    trx: &Arc<Trx>,
+    node: &mut InsNode,
+    savept: TrxSavept,
+) -> Result<(), DbErr> {
     loop {
         let (r, wait) = row_ins_step(env, trx, node).await;
         match r {
@@ -757,30 +793,40 @@ pub async fn row_insert_for_client(
     }
 }
 
+/// A change of a row that isn't in all indexes yet.
+pub(crate) struct Rest {
+    /// The first index that is still to be changed.
+    pub(crate) index_pos: usize,
+    /// From before the statement.
+    pub(crate) savept: TrxSavept,
+}
+
 /// [`row_insert_for_client`] into `table`, if that takes no waiting and no
 /// read. `value` returns the value of each column (for a system column, any
 /// one), or `None` if the row can't be inserted this way. `None`: it has to wait, or it is one of the rarer cases. Then
 /// no page has changed, and the caller goes the ordinary way. The transaction
-/// may have got its id and the IX lock, which that needs, too. The entry for
-/// the clustered index is made in `entry`, which was one before or is new
-/// ([`RowIndex::entry_template`]). After an error,
-/// the caller has to roll back to the savepoint
+/// may have got its id and the IX lock, which that needs, too. The entries
+/// are made in `entries`, which has those of the last row or none. After an
+/// error, the caller has to roll back to the savepoint
 /// ([`RowEnv::handle_error`]).
 ///
 /// First this decides, and may return `None`. Then it changes pages, and
-/// never waits. The caller has the turn of `trx`. The design is in
-/// `docs/design/insert-without-waiting.md`.
+/// never waits. If another index than the clustered one would have to wait,
+/// the row is in the indexes before it, and the caller has to go on with the
+/// [`Rest`], before anybody else can use the transaction. The caller has the
+/// turn of `trx`. The design is in `docs/design/insert-without-waiting.md`.
 pub(crate) fn row_try_insert<V: Deref<Target = [u8]>>(
     env: &RowEnv,
     trx: &Arc<Trx>,
     table: &Arc<RowTable>,
     value: impl Fn(usize) -> Option<Option<V>>,
-    entry: &mut DTuple,
+    entries: &mut Vec<DTuple>,
     last: &mut Option<LastLeaf>,
-) -> Option<Result<(), (DbErr, TrxSavept)>> {
+) -> Option<Result<Option<Rest>, (DbErr, TrxSavept)>> {
     let index = table.clust();
     let def = &index.def;
-    if table.indexes.len() != 1
+    // The check for duplicates in another index can have to wait.
+    if table.indexes[1..].iter().any(|i| i.is_unique())
         || !index.is_unique()
         || index.is_dropped()
         || table.dict.zip_size() != 0
@@ -790,6 +836,10 @@ pub(crate) fn row_try_insert<V: Deref<Target = [u8]>>(
         return None;
     }
     let stack = env.io.pool_stack()?;
+    if entries.is_empty() {
+        entries.push(index.entry_template());
+    }
+    let entry = &mut entries[0];
     row_set_index_entry_of(index, entry, |i| Some((value(i)?, false)))?;
     row_upd_index_entry_sys_field(entry, def, DATA_TRX_ID, trx.id());
     row_upd_index_entry_sys_field(entry, def, DATA_ROLL_PTR, 0);
@@ -799,7 +849,7 @@ pub(crate) fn row_try_insert<V: Deref<Target = [u8]>>(
     let sizes = btr_cur_sizes_without_ext(def, entry).ok()??;
     let n_unique = index.n_unique();
     // It is given back at the end.
-    let _log_room = stack.log.try_log_room(LOG_ROOM_PER_TASK)?;
+    let log_room = stack.log.try_log_room(LOG_ROOM_PER_TASK)?;
     // The first change of a transaction. It has passed all checks, because an
     // id stays also after `None`, as the lock does.
     if trx.get_undo_no() == 0 {
@@ -894,7 +944,56 @@ pub(crate) fn row_try_insert<V: Deref<Target = [u8]>>(
     // After an error, the undo record is there
     // without its row, and the rollback doesn't find one.
     let committed = mtr.commit_now().map(|_| ());
-    Some(r.and(committed).map_err(|e| (e, savept)))
+    drop(log_room);
+    let mut done = r.and(committed).map(|()| 1);
+    if done.is_ok() && table.indexes.len() > 1 {
+        done = try_further_entries(env, trx, table, value, entries);
+    }
+    Some(match done {
+        Ok(n) if n == table.indexes.len() => Ok(None),
+        Ok(index_pos) => Ok(Some(Rest { index_pos, savept })),
+        Err(e) => Err((e, savept)),
+    })
+}
+
+/// The part of [`row_try_insert`] after the clustered index. As in the
+/// ordinary way, each entry has a mini-transaction of its own. Returns the
+/// first index that doesn't have its entry, or the number of indexes.
+fn try_further_entries<V: Deref<Target = [u8]>>(
+    env: &RowEnv,
+    trx: &Arc<Trx>,
+    table: &Arc<RowTable>,
+    value: impl Fn(usize) -> Option<Option<V>>,
+    entries: &mut Vec<DTuple>,
+) -> Result<usize, DbErr> {
+    let mut rt = RowTrx::new(trx, &env.sys, env.sys.lock_sys(), table);
+    rt.only_now = true;
+    for (pos, index) in table.indexes.iter().enumerate().skip(1) {
+        if entries.len() == pos {
+            entries.push(index.entry_template());
+        }
+        if index.is_dropped() {
+            continue;
+        }
+        probe!(locked, NextIndex { pos });
+        let entry = &mut entries[pos];
+        let set =
+            row_set_index_entry_of(index, entry, |i| Some((value(i)?, false)));
+        // The ordinary way returns the error.
+        if set.is_none() || check_key_size(index, entry).is_err() {
+            return Ok(pos);
+        }
+        let r = env.io.try_step(|io| {
+            let (mode, big) = (BTR_MODIFY_LEAF, &mut None);
+            index_entry_step(io, &mut rt, index, entry, mode, false, big)
+        });
+        match r {
+            Some(Ok(Low::Done(split))) => debug_assert!(split.is_none()),
+            Some(Err(e)) if e != DbErr::LockWait => return Err(e),
+            _ => return Ok(pos),
+        }
+    }
+    Ok(table.indexes.len())
 }
 
 // ---------------------------------------------------------------------------

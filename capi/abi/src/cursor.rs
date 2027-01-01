@@ -189,16 +189,16 @@ pub unsafe extern "C" fn ib_cursor_insert_row(
         now_or_wait(
             rt,
             (c, &t.tpl, None),
-            |(c, row, failed)| match c.try_insert_row(row)? {
+            |(c, row, half)| match c.try_insert_row(row)? {
                 Ok(()) => Some(Ok(())),
-                Err(f) => {
-                    *failed = Some(f);
+                Err(h) => {
+                    *half = Some(h);
                     None
                 }
             },
-            |(c, row, failed)| async move {
-                match failed {
-                    Some(f) => c.undo_failed(f).await,
+            |(c, row, half)| async move {
+                match half {
+                    Some(h) => c.end_change(h).await,
                     None => c.insert_row_waiting(row).await,
                 }
             },

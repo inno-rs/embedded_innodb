@@ -111,6 +111,9 @@ pub(crate) const NO_TURNS: &str = "no_turns";
 /// An insert without waiting looks whether its transaction goes on before it
 /// has its turn.
 pub(crate) const READY_BEFORE_TURN: &str = "ready_before_turn";
+/// A change that has to wait between two indexes gives the turn of its
+/// transaction back.
+pub(crate) const HALF_WITHOUT_TURN: &str = "half_without_turn";
 /// Whoever opens a table waits for the dictionary mutex although his own
 /// transaction has got it.
 pub(crate) const LATCH_OVERLOOKED: &str = "latch_overlooked";
@@ -883,6 +886,105 @@ fn inserts_meet_the_end_of_their_transaction() {
         assert_eq!(e.srv().unwrap().lock_sys.n_locks(), 0);
     });
     assert!(N_SHORT.load(Ordering::Relaxed) > 0);
+}
+
+/// Inserts without waiting have to wait at the second index, because others
+/// have locked the gaps there. Then another handle rolls their transaction
+/// back. It waits for the rest of the insert, so that no entry is left.
+#[test]
+fn half_an_insert_meets_the_end_of_its_transaction() {
+    half_an_insert(false);
+}
+
+/// The same, if the caller gives the insert up at the second index, and the
+/// other handle commits. Then the rows before that one are there.
+#[test]
+fn a_dropped_half_of_an_insert_meets_the_end_of_its_transaction() {
+    half_an_insert(true);
+}
+
+fn half_an_insert(drops: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N_HALF: AtomicUsize = AtomicUsize::new(0);
+    const V: &str = "db/v";
+    check(move |e| async move {
+        create(&e, V, false, 0).await;
+        // They need more than one leaf.
+        let all: Vec<Row> = (0..8).map(|i| (10 * i, i, LEN)).collect();
+        let trx = begin(&e).await;
+        for &row in &all {
+            insert(&e, &trx, V, row).await.unwrap();
+        }
+        trx.commit().await.unwrap();
+
+        let holder = begin(&e).await;
+        {
+            let t = e.open_table(V, Some(&holder)).await.unwrap();
+            let mut c = t.open_index_using_name("by_b").await.unwrap();
+            c.set_lock_mode(LckMode::S).await.unwrap();
+            let mut r = c.first().await;
+            while r.is_ok() {
+                r = c.next().await;
+            }
+        }
+        let trx = Arc::new(begin(&e).await);
+        let (e2, trx2) = (e.clone(), trx.clone());
+        let inserts = spawn(async move {
+            let Ok(mut c) = e2.open_table(V, Some(&trx2)).await else {
+                return;
+            };
+            if c.lock(LckMode::Ix).await.is_err() {
+                return;
+            }
+            for a in 71..76 {
+                let mut row = c.clust_read_tuple_create();
+                row.write_u32(0, a).unwrap();
+                row.write_u32(1, a % 4).unwrap();
+                row.col_set_value(2, Some(&[0; 10])).unwrap();
+                let r = match c.try_insert_row(&row) {
+                    Some(Ok(())) => Ok(()),
+                    Some(Err(half)) => {
+                        N_HALF.fetch_add(1, Ordering::Relaxed);
+                        yield_now().await;
+                        if drops {
+                            return;
+                        }
+                        c.end_change(half).await
+                    }
+                    None => c.insert_row_waiting(&row).await,
+                };
+                if r.is_err() {
+                    break;
+                }
+                yield_now().await;
+            }
+        });
+        let holds = spawn(async move {
+            pause(500).await;
+            holder.commit().await.unwrap();
+        });
+        pause(500).await;
+        let trx = trx.hand_over().await;
+        if drops {
+            trx.commit().await.unwrap();
+        } else {
+            trx.rollback().await.unwrap();
+        }
+        inserts.await.unwrap();
+        holds.await.unwrap();
+        let rows = rows(&e, V).await;
+        assert!(drops || rows == all, "{WRONG_ROWS}");
+        let srv = e.srv().unwrap();
+        let id = e.table_get_id(V).await.unwrap().0;
+        let mut m = srv.io.mtr().await.unwrap();
+        for i in &srv.row_table(id).unwrap().indexes {
+            let n = scan(&mut m, i).await.len();
+            assert_eq!(n, rows.len(), "{WRONG_ENTRIES}");
+        }
+        m.commit().await.unwrap();
+        assert_eq!(srv.lock_sys.n_locks(), 0);
+    });
+    assert!(N_HALF.load(Ordering::Relaxed) > 0);
 }
 
 /// Transactions change the same two rows, some of them without having locked
@@ -1917,6 +2019,15 @@ fn planted_insert_after_the_end_is_found() {
     let test =
         concat!(module_path!(), "::inserts_meet_the_end_of_their_transaction");
     assert_bug_is_found(test, READY_BEFORE_TURN, ANY_FAILURE);
+}
+
+#[test]
+fn planted_half_of_an_insert_without_its_turn_is_found() {
+    let test = concat!(
+        module_path!(),
+        "::half_an_insert_meets_the_end_of_its_transaction"
+    );
+    assert_bug_is_found(test, HALF_WITHOUT_TURN, ANY_FAILURE);
 }
 
 #[test]

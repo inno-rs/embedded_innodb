@@ -72,7 +72,7 @@ use crate::{
         test0sim::{Files, name_is},
         test0sim_engine::{
             Found, Machine, Op, Rows, SHARED, Special, Tables, apply,
-            as_found, begin, difference, dml, read_all, scan, v_of,
+            as_found, begin, difference, dml, dml_by, read_all, scan, v_of,
         },
     },
 };
@@ -1640,7 +1640,7 @@ fn a_shutdown_in_a_transaction(m: Machine) {
                 let mut user = tokio::spawn(async move {
                     let trx = begin(&e2).await;
                     for (i, op) in ops2.iter().enumerate() {
-                        dml(&e2, &trx, op, i < 3).await?;
+                        dml_by(&e2, &trx, op, i < 3, true).await?;
                     }
                     trx.commit().await
                 });
@@ -3079,7 +3079,7 @@ fn a_rollback_without_a_free_frame() {
                     drop(between);
                     held
                 };
-                let insert = dml(&e, &trx, &ops[10], false);
+                let insert = dml_by(&e, &trx, &ops[10], false, true);
                 let (held, r) = tokio::join!(occupied, insert);
                 drop(held);
                 if r.is_err() {

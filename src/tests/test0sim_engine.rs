@@ -397,6 +397,18 @@ pub(super) async fn dml(
     op: &Op,
     exists: bool,
 ) -> Result<(), Error> {
+    dml_by(e, trx, op, exists, false).await
+}
+
+/// [`dml`], and with `steps` in the ordinary way, so that a test can stop it
+/// between two mini-transactions.
+pub(super) async fn dml_by(
+    e: &Engine,
+    trx: &Trx,
+    op: &Op,
+    exists: bool,
+    steps: bool,
+) -> Result<(), Error> {
     let (Op::Put(table, id, _) | Op::Del(table, id)) = op else {
         unreachable!("{op:?}")
     };
@@ -405,15 +417,26 @@ pub(super) async fn dml(
     if exists {
         seek(&mut c, *id).await?;
     }
-    let Op::Put(_, _, row) = op else { return c.delete_row().await };
+    let Op::Put(_, _, row) = op else {
+        return match steps {
+            true => c.delete_row_waiting().await,
+            false => c.delete_row().await,
+        };
+    };
     let mut new = c.clust_read_tuple_create();
     fill(&mut new, *id, *row)?;
     if !exists {
-        return c.insert_row(&new).await;
+        return match steps {
+            true => c.insert_row_waiting(&new).await,
+            false => c.insert_row(&new).await,
+        };
     }
     let mut old = c.clust_read_tuple_create();
     c.read_row(&mut old).await?;
-    c.update_row(&old, &new).await
+    match steps {
+        true => c.update_row_waiting(&old, &new).await,
+        false => c.update_row(&old, &new).await,
+    }
 }
 
 /// The rows of `table` read through `index` (`None`: the clustered one).
