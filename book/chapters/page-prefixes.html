@@ -69,7 +69,7 @@
 <p>An entry for every record would save the walk through the group too. But then every insert has to move part of the directory, and the pages above the leaves hold about a quarter fewer records. So there is one for each slot.</p>
 <p>That leaves the question where exactly the prefixes and the shared part are in the page. The answer is <a href="prefix-format.html">the prefix format</a>.</p>
 
-<p class="more">The history is in <a href="https://github.com/inno-rs/inno-rs/issues/304">issue 304</a>. The figures use the 56 slots and the groups of the page in <a href="page-layout.html">The page, byte by byte</a>. For the other types of key, its 300 rows get other keys. The search is <code>search_normalized</code> in <code>src/page/page0cur.rs</code>, and the benchmark of the prefixes is <code>benches/key_prefix_search.rs</code>. All numbers are in <code>docs/design/key-prefixes.md</code>.</p>
+<p class="more">The history is in <a href="https://github.com/inno-rs/inno-rs/issues/304">issue 304</a>. The figures use the 56 slots and the groups of the page in <a href="page-layout.html">The page, byte by byte</a>. For the other types of key, its 300 rows get other keys. The search is <code>search_normalized</code> in <code>src/page/page0cur.rs</code>, and the benchmark of the prefixes is <code>benches/key_prefix_search.rs</code>. All numbers are in <code>docs/design/key-prefixes.md</code>. They are from 24 December 2026, before the engine had prefixes.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>

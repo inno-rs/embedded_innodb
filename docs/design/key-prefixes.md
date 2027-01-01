@@ -1,5 +1,9 @@
 # Key prefixes in the page directory
 
+**This is the state of 24 December 2026,** before the prefixes were built. Since then they are in the engine, as part of the
+[prefix format](page-format.md), and the whole engine was measured with them in the
+[round of benchmarks of #341](../../book/reference/performance/log.md#2026-12-25--the-round-of-benchmarks-of-341).
+
 [Issue #304](https://github.com/inno-rs/inno-rs/issues/304) proposes to
 keep 4 bytes of the key next to each pointer of the page directory, so that a
 search follows fewer pointers to records. This page has the measurements that

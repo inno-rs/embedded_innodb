@@ -1,5 +1,11 @@
 # What page splits cost today
 
+**This is the state of 23 December 2026,** before the changes that it led to. "Today" and "as it is" mean the engine of `0a75d40`. Since then:
+
+- The engine creates 64 rollback segments ([#339](https://github.com/inno-rs/inno-rs/issues/339)), so the mutex that is the limit here no longer is.
+- The [split in steps](blink-split.md) is built. It is the default for tables in the prefix format.
+- Both were measured in the [round of benchmarks of #341](../../book/reference/performance/log.md#2026-12-25--the-round-of-benchmarks-of-341).
+
 Step 4 of [#308](https://github.com/inno-rs/inno-rs/issues/308): is a
 B-link tree, which splits a page with one page latch at a time, worth building?
 
