@@ -25,6 +25,7 @@ use shuttle::{
 use shuttle_tokio::task::{JoinHandle, spawn, yield_now};
 
 use super::{
+    backend::PoolBackend,
     dblwr::{DblwrArea, DoubleWrite},
     park::ParkingLot,
     runtime::{BoxFuture, PoolRuntime, Sleeper, Spawner},
@@ -74,6 +75,7 @@ const TORN: &str = "half of a change";
 const LOST: &str = "a change is lost";
 const GIVEN_UP: &str = "a read ended with its reader";
 const PIN_IGNORED: &str = "a pinned page was evicted";
+const OTHER: &str = "another page was read";
 const LEFT_OVER: &str = "a page of the dropped tablespace is in the pool";
 
 fn pid(no: u32) -> PageId {
@@ -219,6 +221,8 @@ impl Db {
         let id = pid(no);
         let page = self.pool.get(id, LatchMode::Shared, GetMode::Always);
         let page = page.await.unwrap().unwrap();
+        let header = FilHeader::of(page.as_ref());
+        assert_eq!(header.page_no, id.page_no, "{OTHER}");
         let v = value(page.as_ref());
         let changes = self.changes.lock().unwrap();
         assert_eq!(v, changes.get(&no).copied().unwrap_or(0), "{LOST}");
@@ -512,6 +516,30 @@ async fn changes_meet_evictions() {
 #[test]
 fn evicted_pages_come_back() {
     check_db(changes_meet_evictions);
+}
+
+/// A reader finds a page by its hint, without a pin. Before it has the latch,
+/// another page can come into the frame. That takes no reads here: a task that
+/// waits for the disk would let the reader go on too early.
+async fn a_hint_meets_an_eviction() {
+    let db = Db::new(2, 2, 0..1).await;
+    db.read(0).await;
+    let (reader, other) = (db.clone(), db.clone());
+    let tasks = vec![
+        spawn(async move { reader.read(0).await }),
+        spawn(async move {
+            let pool = &other.pool;
+            pool.inner.evict(pool.inner.find(pid(0)).into_iter());
+            // It gets the frame that was freed last.
+            drop(pool.create(pid(1)).await.unwrap());
+        }),
+    ];
+    db.finish(tasks).await;
+}
+
+#[test]
+fn a_frame_gets_another_page_before_its_latch() {
+    check_db(a_hint_meets_an_eviction);
 }
 
 /// Two steps, like two splits, need more new pages than the pool has frames for
@@ -1280,6 +1308,9 @@ pub(super) const ONE_BLOCK: &str = "one_block";
 pub(super) const EVICT_DIRTY: &str = "evict_dirty";
 /// A page is evicted without another look whether it is pinned.
 pub(super) const EVICT_PINNED: &str = "evict_pinned";
+/// A page that was found without a pin is not compared with the one that is
+/// latched.
+pub(super) const OTHER_PAGE: &str = "other_page";
 /// A page that is created is not cleared if it was in the pool.
 pub(super) const KEEP_OLD: &str = "keep_old";
 /// The task of a read waits to be woken by what its first poll, which was
@@ -1411,6 +1442,12 @@ fn planted_wait_for_one_block_is_found() {
 #[test]
 fn planted_eviction_of_a_dirty_page_is_found() {
     finds("evicted_pages_come_back", EVICT_DIRTY, LOST);
+}
+
+#[test]
+fn planted_latch_of_another_page_is_found() {
+    let test = "a_frame_gets_another_page_before_its_latch";
+    finds(test, OTHER_PAGE, OTHER);
 }
 
 #[test]

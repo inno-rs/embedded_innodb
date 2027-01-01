@@ -38,7 +38,12 @@
 <li>Even a shared lock is a counter that every reader changes. Processors have to pass that piece of memory around, and with many threads on the same few pages, it shows.</li>
 <li>Neighbouring pages end up in different places, so a scan gets no help from the processor's cache.</li>
 </ul>
-<p>The other four designs all start from this list. <a href="vmcache.html">vmcache</a> and <a href="pointers.html">pointer swizzling</a> get rid of the search. An <a href="array.html">array</a> makes it a single step. <a href="predict.html">Predictive translation</a> keeps it, and does something useful in the meantime.</p>
+<h2 id="hints">A note of where the page was</h2>
+<p>At the end of December 2026 the engine got a small addition that takes the edge off this list. Beside the table there is an array of <strong>hints</strong>. The page number says which place to look at, and there is the frame where the page probably is.</p>
+<p>A thread goes straight to that frame, and doesn't touch the lock or the pin. If the frame has the right page, the thread takes the latch and then looks at the page number once more, because another page could have moved in just before. If anything is wrong, it asks the table as before. A thread that has to wait for the latch always asks the table, and takes the pin.</p>
+<p>So a page that is in memory is usually found without changing anything that the threads share, except its latch. With eight threads that only read, the engine got 13 to 18 percent more done. The reference has <a href="architecture/buf-design.html#the-page-table-of-hashpool">the rules and the numbers</a>.</p>
+
+<p>The other four designs all start from the list of costs. <a href="vmcache.html">vmcache</a> and <a href="pointers.html">pointer swizzling</a> get rid of the search. An <a href="array.html">array</a> makes it a single step. <a href="predict.html">Predictive translation</a> keeps it, and does something useful in the meantime.</p>
 
 <p class="more">The code is in <code>src/buf/pool/hash.rs</code>. The figure has four shards. The engine has four for each processor, rounded up to a power of two. The reference has <a href="architecture/buf.html">more about the pool</a>. How fast it is next to the others is in <a href="bench-pools.html">the benchmarks</a>.</p>
 </main>

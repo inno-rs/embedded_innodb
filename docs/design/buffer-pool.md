@@ -1438,6 +1438,7 @@ frames:  [Frame; N]   one 16 KiB-aligned allocation (mmap anon / aligned alloc)
 words:   [PageWord; N] CachePadded? no: packed, 8 B each (false sharing measured in 7.3)
 meta:    DescTable[N]  (3.4) + fix: AtomicU32 + lru links
 hash:    [CachePadded<RwLock<HashMap<PageId, BlockId>>>; S]   S = 2^k ≥ 4×ncpu
+hints:   [AtomicU32; 2^k ≥ 2N]                                  where a page probably is (4.2)
 lists:   Mutex<Lists { free: Vec<BlockId>, lru: Lru }>         (index-based Lru from WIP)
 ```
 
@@ -1460,6 +1461,21 @@ get(id, mode):
 The pin is held only while waiting, so guards carry no pin. Eviction requires `fix == 0`, checked
 under the shard write lock (4.4), and an X CAS. `VmPool` pins a page only after a miss, until the
 task that asked for it has latched it, and checks the pin with X held.
+
+**The hint.** A task that only *tries* the latch first looks at `hints[g(id)]`. If the frame `b`
+there has `meta[b].page_id == id`, it goes on with step 2 without the shard lock and without a pin,
+and then step 4 is no longer only defensive:
+
+- The frames, words and descriptors live as long as the pool, so an old hint leads to another page,
+  never to freed memory.
+- With the latch held, nobody can evict the page or give the frame to another one: both need X, and
+  `page_id` is written only under X or while the word is `EVICTED`. So the comparison after the latch
+  decides, and a wrong frame is released again. A task that waits for a latch always pins.
+- A hint is written only when a page comes into the pool, and not while the entry leads to another
+  page of the same place. That page keeps it, and the later one is found by the hash. Eviction and
+  dropping a tablespace don't touch the hints.
+
+A right hint is found without writing to memory that the threads share.
 
 ### 4.3 Lock order (single, documented, debug-checked)
 

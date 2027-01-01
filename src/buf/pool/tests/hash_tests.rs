@@ -15,6 +15,7 @@ use super::conformance::{
 use crate::buf::pool::{
     BufPool, BufPoolConfig, BufferPool, Eviction, GetMode, HashPool,
     LatchMode, PoolDeps, ScanMode,
+    backend::PoolBackend,
     runtime::{BoxFuture, Sleeper, Spawner, TokioRuntime},
 };
 use crate::fil::fil0types::FilHeader;
@@ -125,6 +126,37 @@ async fn pool_drop_with_owned_guard_outstanding() {
     assert_eq!(g.as_ref().len(), crate::innodb::innodb0types::UNIV_PAGE_SIZE);
     drop(g);
     let _ = Arc::new(());
+}
+
+/// Two pages have the same place in the table of hints. The first keeps it
+/// while it is in the pool, and the other is found by the map. When the first
+/// has gone, its old hint leads nobody to a wrong page, and the place is free.
+#[tokio::test]
+async fn two_pages_with_one_hint() {
+    let env = Env::new();
+    let p = HashPool::new(cfg(4), env.deps()).unwrap();
+    // The table has 8 places.
+    let (first, other) = (1, 9);
+    for n in [first, other] {
+        drop(get(&p, n, LatchMode::Shared).await.unwrap());
+    }
+    // Whether `n` is found by its hint, which takes no pin.
+    let by_hint = |n| {
+        let found = p.inner.lookup(pid(n))?;
+        assert_eq!(Some(found.page.b), p.inner.find(pid(n)));
+        Some(found.pin.is_none())
+    };
+    let evict = |n| p.inner.evict(p.inner.find(pid(n)).into_iter());
+    assert_eq!([by_hint(first), by_hint(other)], [Some(true), Some(false)]);
+
+    assert_eq!(evict(first), 1);
+    assert_eq!([by_hint(first), by_hint(other)], [None, Some(false)]);
+
+    assert_eq!(evict(other), 1);
+    for n in [other, first] {
+        drop(get(&p, n, LatchMode::Shared).await.unwrap());
+    }
+    assert_eq!([by_hint(first), by_hint(other)], [Some(false), Some(true)]);
 }
 
 /// The real redo log plugs in as the WAL hook: pages are written only

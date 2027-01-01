@@ -33,7 +33,7 @@
 <li>Pages have to be moved, and a move needs both pages latched.</li>
 <li>Scans gain nothing. The neighbours are as scattered as ever. The authors of the <a href="array.html">array design</a> measured scans at about the speed of a plain hash table.</li>
 </ul>
-<p>For this engine it would be the second choice after the array. Its first half, a hash table that is read without locks, would be useful with or without the guessing.</p>
+<p>For this engine it would be the second choice after the array. Its first half, a hash table that is read without locks, would be useful with or without the guessing. Since then the engine has got <a href="hash.html#hints">a simpler step in this direction</a>.</p>
 
 <p>These were the five ways to a page. The choice between them also decides something that has little to do with speed: whether the pool can get another size while the engine runs. That is what <a href="resize.html">Growing and shrinking</a> is about.</p>
 

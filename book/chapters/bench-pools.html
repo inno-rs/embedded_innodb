@@ -32,7 +32,7 @@
 <h2 id="measured">How it was measured</h2>
 <p>YCSB ran with 200,000 rows of 1 KB and two sizes of the pool: 1 GB, which holds everything, and 32 MB. The three pools ran side by side, each on 8 cores of its own. The pools alone were measured with a program that does nothing but ask for pages.</p>
 <p>For the first chart, the calls ran on the thread of the caller. On that day this was a change only for the measurement, and <a href="bench-threads.html">the reason for it</a> is a story of its own. The engine works like that today.</p>
-<p><strong>Since then</strong>, much has changed around the pools. The first chart is from an engine with one rollback segment, and <a href="bench-segments.html">there are 64 now</a>, so updates are much faster today. That is the same for all three pools.</p>
+<p><strong>Since then</strong>, much has changed around the pools. The first chart is from an engine with one rollback segment, and <a href="bench-segments.html">there are 64 now</a>, so updates are much faster today. That is the same for all three pools. The hash table finds most pages <a href="hash.html#hints">without its lock</a> now, and the three haven't been compared again since.</p>
 
 <h2>Where it doesn't hold</h2>
 <ul>
