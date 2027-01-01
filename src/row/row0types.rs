@@ -7,9 +7,10 @@
 //! [`IndexDef`](crate::rem::rem0types::IndexDef) that the record, page and
 //! B-tree code take.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::{
+    api::{self, TableMeta},
     data::data0types::{
         DATA_N_SYS_COLS, DATA_ROLL_PTR, DATA_ROW_ID, DATA_TRX_ID, DField,
         DTuple, DType,
@@ -365,6 +366,8 @@ pub struct RowTable {
     /// The fields of the clustered index with these columns
     /// (`ModifyRec::ord_fields`).
     pub(crate) ord_fields: Vec<usize>,
+    /// What the cursors on the table share ([`Self::meta`]).
+    meta: OnceLock<Arc<TableMeta>>,
 }
 
 impl RowTable {
@@ -388,7 +391,18 @@ impl RowTable {
                 .chain(restore)
                 .collect();
         }
-        RowTable { dict: table, indexes, ord_part, ord_fields }
+        let meta = OnceLock::new();
+        RowTable { dict: table, indexes, ord_part, ord_fields, meta }
+    }
+
+    /// The table as the API describes it. The first cursor makes that: a
+    /// changed table gets a new descriptor here, so it stays right.
+    pub(crate) fn meta(&self) -> api::Result<&Arc<TableMeta>> {
+        if let Some(meta) = self.meta.get() {
+            return Ok(meta);
+        }
+        let meta = Arc::new(TableMeta::from_dict(&self.dict)?);
+        Ok(self.meta.get_or_init(|| meta))
     }
 
     /// `dict_table_get_first_index`.

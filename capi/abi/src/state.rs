@@ -362,7 +362,8 @@ where
 /// compiler doesn't check that. It holds for the callers, also if they fail:
 ///
 /// - The calls of a cursor try to do all of their work at once. If that fails,
-///   `poll_at_once` ends there, before they wait or read a page.
+///   `poll_at_once` ends there, before they wait or read a page. So do the
+///   calls that open a cursor, if they need the dictionary mutex.
 /// - `Engine::trx_begin` and `Cursor::reset` have no `.await`. They only change
 ///   what is in memory. If the engine has stopped, the begin returns an error,
 ///   and its handle has nothing to roll back.

@@ -216,6 +216,7 @@ pub use api0cfg::{
     CfgCallback, CfgFlag, CfgValue, Config, FILE_FORMATS, file_format_id,
 };
 pub use api0cur::{Cursor, MovetoOutcome, poll_at_once};
+pub(crate) use api0eng::TableMeta;
 pub use api0eng::{Engine, STATUS_VARIABLES};
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use api0eng::{EngineInner, settings_from_env, srv_startup};

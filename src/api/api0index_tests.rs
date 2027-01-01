@@ -1,7 +1,12 @@
 //! DROP INDEX as a part of a transaction: until the commit it only marks the
 //! index, and the tree is freed once nobody can use it any more.
 
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{
+    pin::pin,
+    sync::{Arc, atomic::Ordering},
+    task::Poll,
+    time::Duration,
+};
 
 use rstest::rstest;
 
@@ -278,6 +283,63 @@ async fn an_uncommitted_index_drop_for_others() {
     drop((t, t2, old));
     other.commit().await.unwrap();
     assert_eq!(rows(&e, "db/t").await.len(), 10);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A thread without a runtime opens a cursor at once, unless it needs the
+/// dictionary mutex: then it has not taken it. All cursors share the
+/// description of the table, and a changed table has a new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cursor_opens_at_once_until_the_table_changes() {
+    fn at_once<T>(f: impl Future<Output = T> + Send) -> Option<T>
+    where
+        T: Send,
+    {
+        let poll = || match poll_at_once(pin!(f)) {
+            Poll::Ready(v) => Some(v),
+            Poll::Pending => None,
+        };
+        std::thread::scope(|s| s.spawn(poll).join().unwrap())
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let trx = begin(&e).await;
+    let first = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let names = |c: &Cursor<'_>| -> Vec<String> {
+        c.table.indexes.iter().map(|i| i.name.clone()).collect()
+    };
+    assert_eq!(names(&first), ["PRIMARY", "by_b"]);
+    let id = index_id(&e, "db/t", "by_b").await;
+    let shares = |c: Option<Result<Cursor<'_>>>, index| {
+        let c = c.expect("it waits").unwrap();
+        assert!(Arc::ptr_eq(&c.table, &first.table));
+        assert_eq!(c.index_name(), index);
+    };
+    shares(at_once(e.open_table("db/t", Some(&trx))), "PRIMARY");
+    let t = first.table_id();
+    shares(at_once(e.open_table_using_id(t, Some(&trx))), "PRIMARY");
+    shares(at_once(e.open_index_using_id(id, Some(&trx))), "by_b");
+    shares(at_once(first.open_index_using_name("by_b")), "by_b");
+
+    let d = ddl(&e).await;
+    d.index_drop(id).await.unwrap();
+    d.commit().await.unwrap();
+    let now = e.open_table("db/t", Some(&trx)).await.unwrap();
+    assert_eq!(names(&now), ["PRIMARY"]);
+    assert_eq!(names(&first), ["PRIMARY", "by_b"]);
+    let d = ddl(&e).await;
+    d.table_rename("db/t", "db/m").await.unwrap();
+    d.schema_unlock().await.unwrap();
+    // The mutex is free again, but these would have to take it.
+    assert!(at_once(e.open_table_using_id(t, Some(&trx))).is_none());
+    assert!(at_once(now.open_index_using_name("PRIMARY")).is_none());
+    d.commit().await.unwrap();
+    let renamed = e.open_table("db/m", Some(&trx)).await.unwrap();
+    assert_eq!(renamed.table.schema.name(), "db/m");
+    assert_eq!(now.table.schema.name(), "db/t");
+    drop((first, now, renamed));
+    trx.commit().await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

@@ -7,6 +7,7 @@ use tracing::warn;
 
 use super::{
     ColAttr, DbErr, Error, IndexSchema, Result, TableSchema, TblFmt,
+    api0cur::enter_runtime,
     api0trx::{TakenLatch, Trx},
 };
 pub(crate) use crate::dict::dict0dict::Lookup;
@@ -139,6 +140,7 @@ pub(crate) async fn with_open_table<T>(
     if let Some((table, _handle)) = open_cached(srv, trx, key).await? {
         return open(table);
     }
+    enter_runtime().await;
     let (_turn, mutex) = enter_dict(srv, trx).await?;
     open_table_low(srv, trx, mutex, key, open).await
 }
