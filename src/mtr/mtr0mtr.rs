@@ -1206,7 +1206,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     /// from a tree. The shared latch of the parent, which a search still has
     /// when it comes to a leaf, only stops those who change the parent.
     #[cold]
-    fn spin<T>(
+    pub(crate) fn spin<T>(
         &self,
         id: PageId,
         latch: LatchMode,
@@ -1221,6 +1221,10 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
                 match f() {
                     Err(Stop::PageLatch(..)) => {}
                     r => return r,
+                }
+                // The latch was free, but others can be faster every time.
+                if !cfg!(innodb_shuttle) && std::time::Instant::now() >= end {
+                    break;
                 }
             }
         }
