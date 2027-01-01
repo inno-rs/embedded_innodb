@@ -2,7 +2,7 @@
 //! 3.5; D8, D9, D19). Shared by every pool implementation: it works on a
 //! [`PoolCore`] and descriptor ids.
 //!
-//! Write path of one batch (at most 64 pages):
+//! Write path of one batch (at most 128 pages):
 //!
 //! 1. for each candidate: *try* S (never wait); claim `BEING_WRITTEN`
 //!    (at most one write per page in flight); copy the frame into the
@@ -10,7 +10,9 @@
 //! 2. WAL: `wal.flush_up_to(max copied_newest)` once;
 //! 3. stamp each copy (`buf_flush_init_for_writing`: LSN, new and old
 //!    checksums) - never the shared frame (D9);
-//! 4. doublewrite (if configured): one block write + fsync of space 0;
+//! 4. doublewrite (if configured): one block or both, and one fsync of
+//!    space 0. If only one is free, 4 to 6 are done for its pages first, and
+//!    then for the others;
 //! 5. home writes, all at the same time. Once every one has ended, also if
 //!    some failed, an fsync of every touched space;
 //! 6. completion: a page whose `newest_modification` still equals
@@ -30,7 +32,7 @@ use std::{
 use super::shuttle_tests;
 use super::{
     core::{Counters, PoolCore},
-    dblwr::DoubleWrite,
+    dblwr::{DBLWR_BLOCK_SIZE, DoubleWrite},
     meta::{DescId, F_BEING_WRITTEN, F_IN_FLUSH_LIST},
     sync::{LockLevel, OrderToken},
     wal::WalFlush,
@@ -259,7 +261,7 @@ impl Drop for CopyLatch<'_> {
 }
 
 impl FlushCtx {
-    /// Write one batch of at most 64 candidate pages (module docs).
+    /// Write one batch of at most 128 candidate pages (module docs).
     /// Candidates that are latched X, already being written, clean or
     /// evicted are skipped. Must not be dropped before it ends, because a
     /// write goes on without its future: the pool runs it in a task.
@@ -287,7 +289,7 @@ impl FlushCtx {
         cands: &[DescId],
         latched: bool,
     ) -> Result<FlushReport, DbErr> {
-        let cands = &cands[..cands.len().min(super::dblwr::DBLWR_BLOCK_SIZE)];
+        let cands = &cands[..cands.len().min(2 * DBLWR_BLOCK_SIZE)];
         // Neighbours in a file are written together (step 5). Each place is read
         // once, because a page can go while they are sorted.
         let mut cands = cands.to_vec();
@@ -393,45 +395,58 @@ impl FlushCtx {
         }
         buf_flush_init_for_writing_all(&mut uncompressed, self.use_checksums);
 
-        self.write_staged(core, &guard.pages, &staging, &mut report).await?;
+        let mut staging = &staging[..];
+        while !guard.pages.is_empty() {
+            let pages = &guard.pages;
+            let written =
+                self.write_staged(core, pages, staging, &mut report).await?;
+            staging = &staging[written * UNIV_PAGE_SIZE..];
 
-        // 6. Completion.
-        for s in std::mem::take(&mut guard.pages) {
-            if !self.list.complete(core, s.b, s.newest) {
-                report.pages_redirtied += 1;
+            // 6. Completion.
+            for s in guard.pages.drain(..written) {
+                if !self.list.complete(core, s.b, s.newest) {
+                    report.pages_redirtied += 1;
+                }
+                report.pages_written += 1;
             }
-            report.pages_written += 1;
+            Counters::add(&core.counters.mine().written, written as u64);
         }
-        Counters::add(&core.counters.mine().written, n as u64);
         Ok(report)
     }
 
-    /// Steps 4 and 5 for `pages`, whose images are in `staging`.
+    /// Steps 4 and 5 for `pages`, whose images are in `staging`, or for as many
+    /// of them as the free blocks have room for. Returns how many.
     async fn write_staged(
         &self,
         core: &PoolCore,
         pages: &[Staged],
         staging: &[u8],
         report: &mut FlushReport,
-    ) -> Result<(), DbErr> {
+    ) -> Result<usize, DbErr> {
         // 4. Doublewrite.
-        let slot = match &self.dblwr {
+        let mut n = pages.len();
+        let slots = match &self.dblwr {
             Some(d) => {
-                let n = pages.len();
-                let slot = d.write_block(&self.fil, staging).await?;
+                let slots = d.write_blocks(&self.fil, staging).await?;
+                n = n.min(slots.len() * DBLWR_BLOCK_SIZE);
                 report.dblwr_pages += n;
                 report.dblwr_writes += 1;
                 Counters::add(&core.counters.mine().dblwr_pages, n as u64);
                 Counters::inc(&core.counters.mine().dblwr_writes);
-                Some(slot)
+                slots
             }
-            None => None,
+            None => vec![],
         };
+        let pages = &pages[..n];
         #[cfg(all(test, innodb_shuttle))]
-        let slot = slot.filter(|_| !bug_is_planted(shuttle_tests::SLOT_EARLY));
+        let mut slots = slots;
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::SLOT_EARLY) {
+            slots.clear();
+        }
 
         // If the runtime ends now, nobody learns which pages are whole. This is
-        // dropped before `slot`, so nobody replaces their copies.
+        // dropped before `slots`, so nobody replaces their copies.
         let unfinished = self.fil.fail_if_dropped();
 
         // 5. Home writes, then fsync every touched space.
@@ -484,22 +499,30 @@ impl FlushCtx {
                 spaces.insert(s.id.space_id);
                 continue;
             }
-            torn.push((s.id, image(i).to_vec()));
+            torn.push((i / DBLWR_BLOCK_SIZE, (s.id, image(i).to_vec())));
             // A full disk is the lesser error: it can have space again.
             if matches!(result, Ok(()) | Err(DbErr::OutOfFileSpace)) {
                 result = r;
             }
         }
-        // Also after an error, before another batch gets the slot: these
+        // Also after an error, before another batch gets the blocks: these
         // pages would have no copy then.
         let mut flushed = Ok(());
         for space in spaces {
             flushed = flushed.and(self.fil.flush(space).await);
         }
         std::mem::forget(unfinished);
-        if let Some(slot) = slot {
-            slot.keep(torn);
+        // Each block keeps the pages whose copies it has. Only it can't be used
+        // before they are whole.
+        for (block, slot) in slots.into_iter().enumerate() {
+            #[cfg(all(test, innodb_shuttle))]
+            let block = match bug_is_planted(shuttle_tests::KEPT_ELSEWHERE) {
+                true => 1 - block,
+                false => block,
+            };
+            let its = torn.extract_if(.., |t| t.0 == block);
+            slot.keep(its.map(|t| t.1).collect());
         }
-        flushed.and(result)
+        flushed.and(result).map(|()| n)
     }
 }

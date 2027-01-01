@@ -50,8 +50,8 @@ use crate::{
             assert_bug_is_found, assert_bug_shows, bug_is_planted, check_n,
         },
         test0shuttle_disk::{
-            COPY_REPLACED, ShuttleDisk, ShuttleRuntime, TWO_WRITES, data_file,
-            pause,
+            COPY_REPLACED, NO_COPY, ShuttleDisk, ShuttleRuntime, TWO_WRITES,
+            data_file, pause,
         },
     },
     ut::ut0sync::{block_thread_on, select},
@@ -261,6 +261,7 @@ fn check_db<F: Future<Output = ()> + 'static>(test: fn() -> F) {
             (PAGE_BEFORE_LOG, Plant::PageBeforeLog),
             (CHECKPOINT_TOO_FAR, Plant::CheckpointTooFar),
             (OLDEST_TOO_NEW, Plant::OldestTooNew),
+            (SECOND_BLOCK_LATE, Plant::SecondBlockLate),
         ];
         plant(bugs.into_iter().find(|b| bug_is_planted(b.0)).map(|b| b.1));
         let events = Recorder::default();
@@ -702,7 +703,7 @@ fn batches_share_two_blocks() {
                     for n in 1..=2 {
                         let page = image(pid(no), 10 + Lsn::from(n), n);
                         let slot =
-                            dblwr.write_block(&fil, &page).await.unwrap();
+                            dblwr.write_blocks(&fil, &page).await.unwrap();
                         let page_no = pid(no).page_no;
                         fil.write(0, page_no, 0, &page).await.unwrap();
                         fil.flush(0).await.unwrap();
@@ -731,13 +732,13 @@ fn a_cancelled_batch_leaves_no_block_locked() {
             let (_, fil) = new_disk(geometry, 4, 0..1);
             let dblwr = Arc::new(DoubleWrite::from_area(AREA));
             // Empty batches, so that the blocks can be used again at once.
-            let one = dblwr.write_block(&fil, &[]).await.unwrap();
-            let two = dblwr.write_block(&fil, &[]).await.unwrap();
-            assert_ne!(one.first_page, two.first_page);
+            let one = dblwr.write_blocks(&fil, &[]).await.unwrap();
+            let two = dblwr.write_blocks(&fil, &[]).await.unwrap();
+            assert_ne!(one[0].first_page, two[0].first_page);
             let [cancelled, waiting] = [(); 2].map(|()| {
                 let (dblwr, fil) = (dblwr.clone(), fil.clone());
                 spawn(async move {
-                    drop(dblwr.write_block(&fil, &[]).await.unwrap());
+                    drop(dblwr.write_blocks(&fil, &[]).await.unwrap());
                 })
             });
             pause(3).await;
@@ -1268,6 +1269,11 @@ pub(super) const WRITTEN_TWICE: &str = "written_twice";
 pub(super) const SLOT_EARLY: &str = "slot_early";
 /// Of the pages that a batch couldn't write, only the first keeps its copy.
 pub(super) const KEEP_ONE: &str = "keep_one";
+/// [`Plant::SecondBlockLate`].
+const SECOND_BLOCK_LATE: &str = "second_block_late";
+/// The pages that a batch couldn't write are kept with the block that doesn't
+/// have their copies.
+pub(super) const KEPT_ELSEWHERE: &str = "kept_elsewhere";
 /// A batch waits for the first doublewrite block only.
 pub(super) const ONE_BLOCK: &str = "one_block";
 /// A page is evicted without another look whether it is still clean.
@@ -1382,6 +1388,18 @@ fn planted_early_slot_is_found() {
 fn planted_loss_of_a_copy_is_found() {
     let test = "a_full_disk_stops_some_pages_of_a_batch";
     finds(test, KEEP_ONE, COPY_REPLACED);
+}
+
+#[test]
+fn planted_late_write_of_the_second_block_is_found() {
+    let test = "a_full_disk_stops_some_pages_of_a_batch";
+    finds(test, SECOND_BLOCK_LATE, NO_COPY);
+}
+
+#[test]
+fn planted_copy_kept_with_the_other_block_is_found() {
+    let test = "a_full_disk_stops_some_pages_of_a_batch";
+    finds(test, KEPT_ELSEWHERE, COPY_REPLACED);
 }
 
 #[test]

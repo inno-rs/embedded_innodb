@@ -276,6 +276,9 @@ pub enum Plant {
     OldestTooNew,
     /// Purge removes all that a view opened now would not need.
     PurgeIgnoresViews,
+    /// The pages of a batch go home before the second block of their copies is
+    /// synced.
+    SecondBlockLate,
     /// Recovery writes the repaired pages without copies in the doublewrite
     /// buffer.
     RecoveryWithoutCopies,

@@ -104,7 +104,7 @@ fn to_ibdata(w: &DiskWrite) -> bool {
     name_is(&w.file, "ibdata")
 }
 
-fn to_doublewrite_buffer(w: &DiskWrite) -> bool {
+pub(crate) fn to_doublewrite_buffer(w: &DiskWrite) -> bool {
     to_ibdata(w)
         && !w.pages.is_empty()
         && DBLWR_PAGES.contains(&(w.offset / UNIV_PAGE_SIZE as u64))

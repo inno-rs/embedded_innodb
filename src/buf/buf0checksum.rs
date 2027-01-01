@@ -294,8 +294,8 @@ mod tests {
     #[test]
     fn several_pages_are_stamped_like_single_ones() {
         let mut rng = StdRng::seed_from_u64(901);
-        // A batch has up to 64 pages.
-        for n in (0..=17).chain([63, 64]) {
+        // A batch has up to 128 pages.
+        for n in (0..=17).chain([63, 64, 127, 128]) {
             for use_checksums in [true, false] {
                 let mut pages = vec![[0u8; UNIV_PAGE_SIZE]; n];
                 for (i, page) in pages.iter_mut().enumerate() {

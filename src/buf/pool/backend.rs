@@ -1751,7 +1751,9 @@ fn batch_for_log(
         }
         latched
     };
-    let n = base.cfg.flush_batch;
+    // Twice as many pages need the same fsyncs, if both blocks of the
+    // doublewrite buffer are free.
+    let n = 2 * base.cfg.flush_batch;
     let mut old = list.candidates(core, lsn, n).into_iter();
     if !old.any(can_be_written) {
         return None;

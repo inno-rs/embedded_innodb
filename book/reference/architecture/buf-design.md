@@ -42,7 +42,8 @@ It also has parts that aren't built, such as optimistic reads. What came before 
   rule is enforced once per batch. The flusher drops its S latch right after
   copying a page. LSN and the 1.0.6 checksums are stamped on
   the doublewrite staging copy, never on the shared frame. Batches are 64 pages,
-  one doublewrite block (pages 64..191 of the system tablespace).
+  one of the two doublewrite blocks (pages 64..191 of the system tablespace). A batch
+  that the log asks for has up to 128 pages, if both blocks are free.
 
 ## A pool is put together from parts
 

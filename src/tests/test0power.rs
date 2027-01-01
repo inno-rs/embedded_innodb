@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::{sync::watch, time::timeout};
+use tokio::{sync::watch, task::JoinHandle, time::timeout};
 
 use crate::{
     api::{CfgValue, DbErr, Engine, ShutdownMode, TblFmt},
@@ -32,6 +32,7 @@ use crate::{
             ChangesCommitted, DiskWrite, FileExtended, FileSynced,
             LogRecovered, Trace,
         },
+        test0moments::to_doublewrite_buffer,
         test0rules::{self, Plant, plant},
         test0sim::{Disk, Files, Rng, name_is},
         test0sim_engine::{
@@ -598,6 +599,103 @@ fn a_checkpoint_after_changes_during_a_page_write() {
     };
     run_one(None).unwrap();
     is_found(run_one(Some(Plant::OldestTooNew)));
+}
+
+/// Waits for `batch`, and lets the power fail at each write to the doublewrite
+/// buffer, at every eighth write of pages to their own places, and after each
+/// fsync of a data file.
+async fn cut_in_batch<T>(c: &Cutter, batch: JoinHandle<T>) -> T {
+    let events = &c.m.events;
+    let n = Arc::new(AtomicU64::new(0));
+    let write = || {
+        let n = n.clone();
+        events.pause_at(move |w: &DiskWrite| {
+            !w.pages.is_empty()
+                && (to_doublewrite_buffer(w)
+                    || n.fetch_add(1, Ordering::Relaxed) % 8 == 0)
+        })
+    };
+    let sync =
+        || events.pause_at(|f: &FileSynced| !name_is(&f.file, "ib_log"));
+    let mut written = Box::pin(write().reached());
+    let mut synced = Box::pin(sync().reached());
+    let mut batch = batch;
+    loop {
+        // The next stop is there before this one goes on.
+        let _stopped: Box<dyn Send> = tokio::select! {
+            w = &mut written => {
+                written = Box::pin(write().reached());
+                let is_copy = to_doublewrite_buffer(&w);
+                c.cut(format!("pages are written (copies: {is_copy})"));
+                Box::new(w)
+            }
+            f = &mut synced => {
+                synced = Box::pin(sync().reached());
+                c.cut(format!("{:?} is synced", f.file));
+                Box::new(f)
+            }
+            r = &mut batch => return r.unwrap(),
+        };
+    }
+}
+
+/// A batch that the log waits for has more pages than fit into one block of the
+/// doublewrite buffer. With both blocks free, it needs one fsync for all copies.
+/// If another batch has one of them, it doesn't wait for it, and writes its
+/// pages in two rounds. The power fails at each step, when any part of the copies
+/// in both blocks, or of the pages, can be on the disk.
+#[test]
+fn a_batch_in_both_blocks_of_the_doublewrite_buffer() {
+    let run_one = |bug| {
+        let rows = |seed| large(1..60, seed);
+        power_failures(
+            Special::default(),
+            bug,
+            async |e, commits| run(e, commits, rows(0), false).await,
+            async |e, commits, c| {
+                let srv = e.srv().unwrap().clone();
+                let pool = &srv.stack.pool;
+                for i in 1..5 {
+                    let is_busy = i % 2 == 0;
+                    checkpoint(e.clone()).await.unwrap();
+                    run(e, commits, rows(1000 * i), true).await;
+                    let other = if is_busy {
+                        let home = c.m.events.pause_at(|w: &DiskWrite| {
+                            !w.pages.is_empty() && !to_doublewrite_buffer(w)
+                        });
+                        let srv = srv.clone();
+                        let other = tokio::spawn(async move {
+                            let pool = &srv.stack.pool;
+                            pool.flush_list_up_to(Lsn::MAX, 3).await.unwrap()
+                        });
+                        Some((home.reached().await, other))
+                    } else {
+                        None
+                    };
+                    let before = pool.stats();
+                    let srv = srv.clone();
+                    let batch = tokio::spawn(async move {
+                        let pool = &srv.stack.pool;
+                        let oldest = pool.oldest_modification().unwrap();
+                        pool.preflush(oldest + 1, true).await.unwrap()
+                    });
+                    cut_in_batch(c, batch).await;
+                    let now = pool.stats();
+                    let pages =
+                        now.dblwr_pages_written - before.dblwr_pages_written;
+                    let writes = now.dblwr_writes - before.dblwr_writes;
+                    assert!(pages > 64, "{pages}");
+                    assert_eq!(writes, 1 + u64::from(is_busy));
+                    if let Some((home, other)) = other {
+                        drop(home);
+                        other.await.unwrap();
+                    }
+                }
+            },
+        )
+    };
+    run_one(None).unwrap();
+    is_found(run_one(Some(Plant::SecondBlockLate)));
 }
 
 /// To the first log file.
