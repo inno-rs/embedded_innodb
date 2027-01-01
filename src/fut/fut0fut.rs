@@ -121,10 +121,7 @@ pub trait FilePages: Send {
         page_no: PageNo,
     ) -> Result<&[u8], Stop> {
         let id = PageId { space_id: space, page_no };
-        if self.page_latch(id).is_none() {
-            self.try_latch(id, PageLatch::X)?;
-        }
-        Ok(self.held(id)?)
+        Ok(self.try_hold(id, PageLatch::X)?.frame)
     }
 
     /// [`page_mut`](Self::page_mut), if that takes no waiting and no read.
@@ -389,11 +386,29 @@ impl<P: BufferPool, L: MtrLogSink> FilePages for Mtr<'_, P, L> {
 
     fn held_mut(&mut self, page: PageId) -> Result<MtrPage<'_>, DbErr> {
         match self.slot_of(page) {
-            Some(s) if self.page_latch(page) == Some(PageLatch::X) => {
+            Some(s) if self.latch_at(s) == LatchMode::Exclusive => {
                 Ok(Mtr::page_mut(self, s))
             }
             _ => Err(not_latched(self, page)),
         }
+    }
+
+    #[inline]
+    fn try_page_mut(
+        &mut self,
+        space: SpaceId,
+        page_no: PageNo,
+    ) -> Result<MtrPage<'_>, Stop> {
+        let page = PageId { space_id: space, page_no };
+        let slot = match self.slot_of(page) {
+            Some(s) if self.latch_at(s) == LatchMode::Exclusive => s,
+            Some(_) => {
+                debug_assert!(false, "S -> X upgrade of {page}");
+                return Err(DbErr::Error.into());
+            }
+            None => self.try_latch_new(page, PageLatch::X)?,
+        };
+        Ok(Mtr::page_mut(self, slot))
     }
 
     fn savepoint(&self) -> usize {

@@ -493,6 +493,14 @@ impl FilePages for EnvMtr<'_> {
         each!(self, m => FilePages::try_hold(m, page, latch))
     }
 
+    fn try_page_mut(
+        &mut self,
+        space: SpaceId,
+        page_no: PageNo,
+    ) -> Result<MtrPage<'_>, Stop> {
+        each!(self, m => FilePages::try_page_mut(m, space, page_no))
+    }
+
     async fn latch_page(
         &mut self,
         page: PageId,
