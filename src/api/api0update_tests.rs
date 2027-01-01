@@ -1040,3 +1040,25 @@ async fn changes_give_way_to_other_tasks(
     trx.commit().await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// A delete through a cursor whose table was truncated finds no row. It takes
+/// no lock then, so the table can be truncated again.
+#[tokio::test]
+async fn a_delete_without_a_row_takes_no_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.first().await.unwrap();
+    e.table_truncate("db/t").await.unwrap();
+    assert!(c.next().await.is_err());
+    let locks = &e.srv().unwrap().lock_sys;
+    let n_locks = locks.n_locks();
+    assert!(c.delete_row().await.is_err());
+    assert_eq!(locks.n_locks(), n_locks);
+    let again = timeout(LIMIT, e.table_truncate("db/t")).await;
+    again.unwrap().unwrap();
+    drop(c);
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}

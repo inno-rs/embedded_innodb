@@ -813,12 +813,15 @@ pub(crate) fn row_try_change(
                 )
     };
     let mut mtr = Mtr::with_env(&stack.pool, &stack.log, &stack.env);
-    let Some(leaf) = pcur.try_latch_record(&mut mtr) else {
-        // Many want the page. The transaction gets both now, and not when it
-        // has the page and the others wait for it.
-        drop((mtr, log_room));
-        has_id_and_lock();
-        return None;
+    let leaf = match pcur.try_latch_record(&mut mtr) {
+        Ok(leaf) => leaf?,
+        Err(_) => {
+            // Many want the page. The transaction gets both now, and not when
+            // it has the page and the others wait for it.
+            drop((mtr, log_room));
+            has_id_and_lock();
+            return None;
+        }
     };
     let (p, page, rec) = (mtr.bytes(leaf), pcur.page(), pcur.rec());
     let offsets = page_rec_get_offsets(p, rec, def, usize::MAX).ok()?;

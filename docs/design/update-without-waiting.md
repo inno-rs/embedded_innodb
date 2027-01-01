@@ -34,7 +34,7 @@ A delete only sets the mark of the record, so the size doesn't matter for it.
 |---|---|---|
 | 1 | Take the turn of the transaction, check its state and the table, and find the columns that differ | rows that the cursor has read ahead are forgotten, which the ordinary way does as well |
 | 2 | Reserve room in the log files | nothing: a guard gives it back |
-| 3 | Latch the stored page exclusively. Its modify clock must be the stored one | nothing: the latch is released. If this step itself fails, step 5 follows, and then the ordinary way |
+| 3 | Latch the stored page exclusively. Its modify clock must be the stored one | nothing: the latch is released. If the page is busy or not in memory, step 5 follows, and then the ordinary way |
 | 4 | Check the record: the delete mark, values outside the page, the sizes | nothing: it only reads |
 | 5 | If this is the first change of the transaction: get an id, and the IX lock on the table | the id and the lock, which the ordinary way needs as well |
 | 6 | Look for others who have the row | nothing: no request is put in the queue |
