@@ -484,10 +484,8 @@ async fn a_damaged_table_page(
         assert_eq!(e, DbErr::EndOfIndex);
         found.retain(|id, v| *v == value(*id, 0));
         assert!(by_v == found);
-        // Back and forth over the page. (Such a turn at its end may miss a
-        // record that is out of place.)
-        let turns = if what == "last key" { 0 } else { 2 };
-        for from in [first_lost - 1, first_lost + 80].into_iter().take(turns) {
+        // Back and forth over the page.
+        for from in [first_lost - 1, first_lost + 80] {
             db.turn(from).await;
         }
     }
