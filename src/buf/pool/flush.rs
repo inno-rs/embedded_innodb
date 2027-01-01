@@ -95,6 +95,7 @@ impl FlushList {
     }
 
     /// `buf_flush_note_modification`. The caller holds X on `b`.
+    #[inline]
     pub fn note(&self, core: &PoolCore, b: DescId, start: Lsn, end: Lsn) {
         let m = core.meta(b);
         let (_t, mut set) = self.lock();

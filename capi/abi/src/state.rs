@@ -557,6 +557,7 @@ pub(crate) fn guard<R>(func: &str, on_panic: R, f: impl FnOnce() -> R) -> R {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(r) => r,
         Err(p) => {
+            std::hint::cold_path();
             log(&format!(
                 "InnoDB: internal error (panic) in {func}: {}",
                 panic_message(p.as_ref())
@@ -574,12 +575,19 @@ pub(crate) fn err_guard(
     guard(func, DbErr::Error.as_i32(), || match f() {
         Ok(()) => DbErr::Success.as_i32(),
         Err(e) => {
+            std::hint::cold_path();
             if let Some(c) = e.context() {
                 tracing::debug!("{func}: {}: {c}", e.code().name());
             }
             e.code().as_i32()
         }
     })
+}
+
+/// The error for a NULL argument.
+#[cold]
+fn is_null(what: &str) -> Error {
+    invalid(&format!("{what} is NULL"))
 }
 
 /// `DB_INVALID_INPUT`.
@@ -616,7 +624,7 @@ pub(crate) unsafe fn handle<'a, T>(
     what: &str,
 ) -> Result<&'a mut T> {
     // SAFETY: as documented.
-    unsafe { p.as_mut() }.ok_or_else(|| invalid(&format!("{what} is NULL")))
+    unsafe { p.as_mut() }.ok_or_else(|| is_null(what))
 }
 
 /// An out-pointer argument. NULL is `DB_INVALID_INPUT`.
@@ -626,7 +634,7 @@ pub(crate) unsafe fn handle<'a, T>(
 /// `p` is NULL or valid for writes.
 pub(crate) unsafe fn out<'a, T>(p: *mut T, what: &str) -> Result<&'a mut T> {
     // SAFETY: as documented.
-    unsafe { p.as_mut() }.ok_or_else(|| invalid(&format!("{what} is NULL")))
+    unsafe { p.as_mut() }.ok_or_else(|| is_null(what))
 }
 
 /// Converts a C enum value to its Rust enum (`DB_INVALID_INPUT` if it is

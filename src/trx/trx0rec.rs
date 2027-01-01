@@ -308,6 +308,7 @@ impl Writer<'_> {
         self.ptr += mach_write_compressed(&mut self.page[self.ptr..], n);
     }
 
+    #[inline]
     fn much_compressed(&mut self, n: u64) {
         self.ptr +=
             mach_dulint_write_much_compressed(&mut self.page[self.ptr..], n);

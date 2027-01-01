@@ -280,6 +280,7 @@ impl BufferPool for BufPool {
         async move { each!(self, p => p.reserve(n, may_wait).await) }
     }
 
+    #[inline]
     fn try_get<'p>(
         &'p self,
         id: PageId,
@@ -350,6 +351,7 @@ impl BufferPool for BufPool {
         each!(self, p => p.set_read_hook(hook))
     }
 
+    #[inline]
     fn note_modification(
         &self,
         g: &mut PageWriteGuard<'_>,

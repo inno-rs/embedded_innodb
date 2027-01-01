@@ -615,8 +615,10 @@ impl PageState {
 
     /// [`PageState::snapshot`] of the frame and, for a page of a
     /// compressed tablespace, its compressed image.
+    #[inline]
     pub fn snapshot_zip(&mut self, frame: &[u8], zip: Option<&PageZipDes>) {
         if self.before.is_none() && redo_verify() {
+            std::hint::cold_path();
             self.before = Some(frame.into());
             self.before_zip = zip.cloned();
         }

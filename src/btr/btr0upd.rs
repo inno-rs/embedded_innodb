@@ -250,6 +250,7 @@ pub fn row_upd_rec_sys_fields(
 }
 
 /// `row_upd_index_entry_sys_field`.
+#[inline]
 pub fn row_upd_index_entry_sys_field(
     entry: &mut DTuple,
     index: &IndexDef,
