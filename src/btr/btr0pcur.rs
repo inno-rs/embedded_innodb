@@ -290,21 +290,21 @@ impl BtrPcur {
     }
 
     /// The leaf of the stored record, latched exclusively, if the record is
-    /// still in the same place, and that takes no waiting and no read. After
-    /// `None`, `mtr` may have latched the leaf.
+    /// still in the same place. After `None`, `mtr` may have latched the leaf.
+    /// It is an error if that takes waiting or a read.
     pub(crate) fn try_latch_record<P: BufferPool, L: MtrLogSink>(
         &self,
         mtr: &mut Mtr<'_, P, L>,
-    ) -> Option<Slot> {
-        let s = self.stored.as_ref()?;
+    ) -> Result<Option<Slot>, Stop> {
+        let Some(s) = self.stored.as_ref() else { return Ok(None) };
         if s.rel_pos != RelPos::On
             || s.salvaged
             || self.pos_state == PosState::NotPositioned
         {
-            return None;
+            return Ok(None);
         }
-        let leaf = mtr.try_get(s.page, LatchMode::Exclusive).ok()?;
-        (mtr.modify_clock(leaf) == s.modify_clock).then_some(leaf)
+        let leaf = mtr.try_get(s.page, LatchMode::Exclusive)?;
+        Ok((mtr.modify_clock(leaf) == s.modify_clock).then_some(leaf))
     }
 
     /// `btr_pcur_open_at_index_side`: before the first (`from_left`) or
