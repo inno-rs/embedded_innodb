@@ -11,7 +11,10 @@ use super::{
     api0insert_tests::{Kind, LIMIT, begin, create, fill, insert, open},
     *,
 };
-use crate::buf::pool::{BufferPool, ReadAhead};
+use crate::{
+    buf::pool::{BufferPool, ReadAhead},
+    trx::trx0purge::PURGE_BATCH_PAGES,
+};
 
 /// Moves the cursor to the row `a`, and returns it.
 async fn at(c: &mut Cursor<'_>, a: u32) -> Tuple {
@@ -144,13 +147,16 @@ async fn a_crash_leaves_logs_that_purge_has_read() {
 /// The logs that purge has read, but not cut off, take at most a sixteenth of
 /// the pool, and after 64 batches they are cut in any case. A slow shutdown
 /// leaves none.
+///
+/// The test runs the batches itself and looks after each one: beside the purge
+/// task, a slow reader would miss the highest numbers.
 #[rstest]
 #[case::small_pool(320)]
 #[case::medium_pool(1600)]
 #[case::large_pool(8192)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn logs_that_are_not_cut_off_stay_few(#[case] frames: u64) {
-    const BATCH: usize = 21;
+    const BATCH: usize = PURGE_BATCH_PAGES as usize;
     let part = frames as usize / 16;
     let dir = tempfile::tempdir().unwrap();
     let setup = Setup { frames, ..Setup::new(ReadAhead::Off) };
@@ -158,6 +164,9 @@ async fn logs_that_are_not_cut_off_stay_few(#[case] frames: u64) {
     let srv = e.srv().unwrap().clone();
     assert_eq!(srv.stack.pool.stats().pages_total as u64, frames);
     fill(&e, "db/t", Kind::Plain).await;
+    srv.stop_purge_task().await;
+    let mut purger = srv.row_env().purger();
+    while srv.purge.run_batch(&mut purger).await.unwrap() > 0 {}
     // Purge has to wait for this one.
     let reader = begin(&e).await;
     assert!(!rows(&e, "db/t").await.is_empty());
@@ -169,31 +178,24 @@ async fn logs_that_are_not_cut_off_stay_few(#[case] frames: u64) {
     }
     drop(c);
     let trx_sys = srv.trx_sys.clone();
-    assert!(trx_sys.history_len() >= 800);
+    assert_eq!(trx_sys.history_len(), 800);
     reader.commit().await.unwrap();
     let (mut most, mut most_at_the_end) = (0, 0);
-    let wait = async {
-        while trx_sys.history_len() > 0 {
-            srv.wake_purge();
-            // In this order, or logs could count that have just been cut.
-            let read = srv.purge.position().0;
-            let unread = nos.iter().filter(|n| **n >= read).count();
-            let all = trx_sys.history_len() as usize;
-            let uncut = all.saturating_sub(unread);
-            most = most.max(uncut);
-            if (1..400).contains(&unread) {
-                most_at_the_end = most_at_the_end.max(uncut);
-            }
-            if unread == 0 {
-                break;
-            }
-            tokio::task::yield_now().await;
+    loop {
+        assert!(srv.purge.run_batch(&mut purger).await.unwrap() > 0);
+        let read = srv.purge.position().0;
+        let unread = nos.iter().filter(|n| **n >= read).count();
+        let uncut = trx_sys.history_len() as usize - unread;
+        most = most.max(uncut);
+        if (1..200).contains(&unread) {
+            most_at_the_end = most_at_the_end.max(uncut);
         }
-    };
-    timeout(LIMIT, wait).await.unwrap();
-    println!("{most} logs");
-    // The task may be one batch ahead of the number that was read.
-    assert!(most <= part + 2 * BATCH, "{most}");
+        if unread == 0 {
+            break;
+        }
+    }
+    println!("{most} logs, {most_at_the_end} at the end");
+    assert!(most <= part, "{most}");
     if frames > 1000 {
         // Also after it has been cut for the first time.
         let end = most_at_the_end;
