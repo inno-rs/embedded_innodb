@@ -591,7 +591,6 @@ impl FspIo for MemSpaces {
             st.raw = true;
         }
         st.before = None;
-        st.before_zip = None;
         st.snapshot_zip(frame, zip.as_deref());
         st.modified = true;
         Ok(MtrPage::with_zip(frame, zip, &mut self.log, st, id))
