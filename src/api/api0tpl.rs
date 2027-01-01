@@ -74,11 +74,16 @@ impl Field {
         }
     }
 
+    #[inline]
     fn get(&self) -> Option<&[u8]> {
-        (!self.is_null).then_some(match &self.buf {
-            Buf::Short(b) => &b[..usize::from(self.short_len)],
-            Buf::Long(b) => b,
-        })
+        if self.is_null {
+            return None;
+        }
+        match &self.buf {
+            // It is never longer than the array.
+            Buf::Short(b) => b.get(..usize::from(self.short_len)),
+            Buf::Long(b) => Some(b),
+        }
     }
 
     fn bytes_mut(&mut self) -> &mut [u8] {
@@ -206,8 +211,29 @@ pub struct Tuple {
 }
 
 macro_rules! int_accessors {
-    ($( $read:ident, $write:ident, $t:ty, $signed:expr; )+) => {
+    ($( $read:ident, $try_read:ident, $write:ident, $t:ty, $signed:expr; )+) => {
         $(
+            #[doc = concat!("[`Self::", stringify!($read), "`], with `None` for an error.")]
+            #[doc(hidden)]
+            #[inline]
+            pub fn $try_read(&self, col: usize) -> Option<Option<$t>> {
+                const N: usize = std::mem::size_of::<$t>();
+                let (m, f) = (self.cols.get(col)?, self.fields.get(col)?);
+                let unsigned = m.attr.contains(ColAttr::UNSIGNED);
+                if m.col_type != ColType::Int
+                    || m.type_len as usize != N
+                    || ($signed && unsigned)
+                {
+                    return None;
+                }
+                let Some(v) = f.get() else { return Some(None) };
+                let mut be = *v.first_chunk::<N>()?;
+                if unsigned {
+                    be[0] ^= 0x80;
+                }
+                Some(Some(<$t>::from_be_bytes(be)))
+            }
+
             #[doc = concat!(
                 "`ib_tuple_", stringify!($read), "`: reads an `", stringify!($t),
                 "` column. `Ok(None)` is SQL NULL (1.0.6 leaves the output ",
@@ -216,16 +242,7 @@ macro_rules! int_accessors {
                 "a signed read is requested."
             )]
             pub fn $read(&self, col: usize) -> Result<Option<$t>> {
-                const N: usize = std::mem::size_of::<$t>();
-                self.check_int(col, N, $signed)?;
-                Ok(self.fields[col].get().map(|v| {
-                    let mut be = [0u8; N];
-                    be.copy_from_slice(&v[..N]);
-                    if self.cols[col].attr.contains(ColAttr::UNSIGNED) {
-                        be[0] ^= 0x80;
-                    }
-                    <$t>::from_be_bytes(be)
-                }))
+                self.$try_read(col).ok_or_else(|| self.type_error(col))
             }
 
             #[doc = concat!(
@@ -334,16 +351,11 @@ impl Tuple {
         Ok(())
     }
 
-    fn check_int(&self, col: usize, size: usize, signed: bool) -> Result<()> {
-        self.check_col(col)?;
-        let m = &self.cols[col];
-        if m.col_type != ColType::Int
-            || m.type_len as usize != size
-            || (signed && m.attr.contains(ColAttr::UNSIGNED))
-        {
-            return Err(Error::new(DbErr::DataMismatch));
-        }
-        Ok(())
+    /// Why column `col` doesn't have the type that the caller wants.
+    #[cold]
+    fn type_error(&self, col: usize) -> Error {
+        let no_col = self.check_col(col).err();
+        no_col.unwrap_or_else(|| Error::new(DbErr::DataMismatch))
     }
 
     /// `ib_col_set_value`. `None` sets SQL NULL (`len == IB_SQL_NULL`).
@@ -415,15 +427,20 @@ impl Tuple {
     /// `ib_col_get_len`: stored length, `None` for SQL NULL
     /// (`IB_SQL_NULL`).
     pub fn col_get_len(&self, col: usize) -> Result<Option<usize>> {
-        self.check_col(col)?;
-        Ok(self.fields[col].get().map(<[u8]>::len))
+        Ok(self.col_get_value(col)?.map(<[u8]>::len))
     }
 
     /// `ib_col_get_value`: the stored bytes (InnoDB format for numbers),
     /// `None` for SQL NULL.
     pub fn col_get_value(&self, col: usize) -> Result<Option<&[u8]>> {
-        self.check_col(col)?;
-        Ok(self.fields[col].get())
+        self.try_col_get_value(col).ok_or_else(|| self.type_error(col))
+    }
+
+    /// [`Self::col_get_value`], with `None` if there is no such column.
+    #[doc(hidden)]
+    #[inline]
+    pub fn try_col_get_value(&self, col: usize) -> Option<Option<&[u8]>> {
+        self.fields.get(col).map(Field::get)
     }
 
     /// `ib_col_copy_value`: copies the value into `dst` and returns the
@@ -490,14 +507,14 @@ impl Tuple {
     }
 
     int_accessors! {
-        read_i8, write_i8, i8, true;
-        read_u8, write_u8, u8, false;
-        read_i16, write_i16, i16, true;
-        read_u16, write_u16, u16, false;
-        read_i32, write_i32, i32, true;
-        read_u32, write_u32, u32, false;
-        read_i64, write_i64, i64, true;
-        read_u64, write_u64, u64, false;
+        read_i8, try_read_i8, write_i8, i8, true;
+        read_u8, try_read_u8, write_u8, u8, false;
+        read_i16, try_read_i16, write_i16, i16, true;
+        read_u16, try_read_u16, write_u16, u16, false;
+        read_i32, try_read_i32, write_i32, i32, true;
+        read_u32, try_read_u32, write_u32, u32, false;
+        read_i64, try_read_i64, write_i64, i64, true;
+        read_u64, try_read_u64, write_u64, u64, false;
     }
 
     fn check_type(&self, col: usize, t: ColType) -> Result<()> {
@@ -511,19 +528,46 @@ impl Tuple {
     /// `ib_tuple_read_float`. `DB_DATA_MISMATCH` unless the column is
     /// FLOAT; `Ok(None)` is SQL NULL.
     pub fn read_float(&self, col: usize) -> Result<Option<f32>> {
-        self.check_type(col, ColType::Float)?;
-        Ok(self.fields[col]
-            .get()
-            .map(|v| f32::from_le_bytes(v[..4].try_into().expect("4 bytes"))))
+        self.try_read_float(col).ok_or_else(|| self.type_error(col))
+    }
+
+    /// [`Self::read_float`], with `None` for an error.
+    #[doc(hidden)]
+    #[inline]
+    pub fn try_read_float(&self, col: usize) -> Option<Option<f32>> {
+        let v = self.try_read_bytes(col, ColType::Float)?;
+        Some(v.map(f32::from_le_bytes))
+    }
+
+    /// The value of a column of type `t`, which has `N` bytes.
+    #[inline]
+    fn try_read_bytes<const N: usize>(
+        &self,
+        col: usize,
+        t: ColType,
+    ) -> Option<Option<[u8; N]>> {
+        let (m, f) = (self.cols.get(col)?, self.fields.get(col)?);
+        if m.col_type != t {
+            return None;
+        }
+        match f.get() {
+            Some(v) => Some(Some(*v.first_chunk()?)),
+            None => Some(None),
+        }
     }
 
     /// `ib_tuple_read_double`. `DB_DATA_MISMATCH` unless the column is
     /// DOUBLE; `Ok(None)` is SQL NULL.
     pub fn read_double(&self, col: usize) -> Result<Option<f64>> {
-        self.check_type(col, ColType::Double)?;
-        Ok(self.fields[col]
-            .get()
-            .map(|v| f64::from_le_bytes(v[..8].try_into().expect("8 bytes"))))
+        self.try_read_double(col).ok_or_else(|| self.type_error(col))
+    }
+
+    /// [`Self::read_double`], with `None` for an error.
+    #[doc(hidden)]
+    #[inline]
+    pub fn try_read_double(&self, col: usize) -> Option<Option<f64>> {
+        let v = self.try_read_bytes(col, ColType::Double)?;
+        Some(v.map(f64::from_le_bytes))
     }
 
     /// `ib_tuple_write_float`. `DB_DATA_MISMATCH` unless the column is

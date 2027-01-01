@@ -146,6 +146,25 @@ static void t_sec_read(void)
 	stop();
 }
 
+/* Each way to read a number, on each column: the error, and what it writes. */
+static void read_all(const char* what, ib_tpl_t t)
+{
+	int i, n = ib_tuple_get_n_user_cols(t);
+	P("-- read all, %s\n", what);
+	for (i = 0; i < n; i++) {
+#define R(name, type) do { \
+	type v; ib_err_t e; \
+	memset(&v, 0x5a, sizeof v); \
+	e = ib_tuple_read_##name(t, i, &v); \
+	P("col %d " #name " %s ", i, ib_strerror(e)); hex(&v, sizeof v); P("\n"); \
+} while (0)
+		R(i8, ib_i8_t); R(u8, ib_u8_t); R(i16, ib_i16_t); R(u16, ib_u16_t);
+		R(i32, ib_i32_t); R(u32, ib_u32_t); R(i64, ib_i64_t); R(u64, ib_u64_t);
+		R(float, float); R(double, double);
+#undef R
+	}
+}
+
 static ib_id_t create_t2(void)
 {
 	ib_tbl_sch_t s; ib_idx_sch_t i; ib_id_t id = 0; ib_trx_t t;
@@ -223,6 +242,7 @@ static void t_tuple_types(void)
 	P("copy d len4 -> %lu\n", (unsigned long) ib_col_copy_value(r, 10, buf, 4));
 	P("copy vc len2 -> %lu\n", (unsigned long) ib_col_copy_value(r, 3, buf, 2));
 	P("copy NULL a -> %ld\n", (long) ib_col_copy_value(r, 0, buf, 4) == (long) IB_SQL_NULL ? -1L : 0L);
+	read_all("with values", r);
 	n = ib_tuple_get_n_user_cols(r);
 	E("set sys col n_user", ib_col_set_value(r, n, "abcdef", 6));
 	E("set sys col n_user NULL", ib_col_set_value(r, n, NULL, IB_SQL_NULL));
@@ -231,6 +251,7 @@ static void t_tuple_types(void)
 	E("insert with NULL in NOT NULL a", ib_cursor_insert_row(c, r));
 	r = ib_tuple_clear(r);
 	P("clear -> %s\n", r ? "tuple" : "NULL");
+	read_all("all NULL", r);
 	dump_tpl("after clear", r);
 	ib_tuple_delete(r);
 	ib_cursor_close(c);

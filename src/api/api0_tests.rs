@@ -399,6 +399,53 @@ fn tuple_int_encoding_and_roundtrip() {
     assert_eq!(t.col_set_value(5, None).unwrap_err(), DbErr::InvalidInput);
 }
 
+/// Whatever is wrong with a column, a program that reads it gets the same error
+/// for a value as for SQL NULL.
+#[test]
+fn tuple_reads_check_the_column_first() {
+    for (attr, len) in [ColAttr::NONE, ColAttr::UNSIGNED]
+        .into_iter()
+        .flat_map(|a| [1u32, 2, 4, 8].map(|n| (a, n)))
+    {
+        let mut t = int_tuple(attr, len);
+        for is_null in [false, true] {
+            let v = [1; 8];
+            let v = (!is_null).then_some(&v[..len as usize]);
+            t.col_set_value(0, v).unwrap();
+            let signed = [
+                (1, t.read_i8(0).map(|v| v.is_none())),
+                (2, t.read_i16(0).map(|v| v.is_none())),
+                (4, t.read_i32(0).map(|v| v.is_none())),
+                (8, t.read_i64(0).map(|v| v.is_none())),
+            ];
+            let unsigned = [
+                (1, t.read_u8(0).map(|v| v.is_none())),
+                (2, t.read_u16(0).map(|v| v.is_none())),
+                (4, t.read_u32(0).map(|v| v.is_none())),
+                (8, t.read_u64(0).map(|v| v.is_none())),
+            ];
+            for (n, r) in signed {
+                match n == len && attr == ColAttr::NONE {
+                    true => assert_eq!(r.unwrap(), is_null),
+                    false => assert_eq!(r.unwrap_err(), DbErr::DataMismatch),
+                }
+            }
+            for (n, r) in unsigned {
+                match n == len {
+                    true => assert_eq!(r.unwrap(), is_null),
+                    false => assert_eq!(r.unwrap_err(), DbErr::DataMismatch),
+                }
+            }
+            assert_eq!(t.read_float(0).unwrap_err(), DbErr::DataMismatch);
+            assert_eq!(t.read_double(0).unwrap_err(), DbErr::DataMismatch);
+        }
+        assert_eq!(t.read_u32(1).unwrap_err(), DbErr::InvalidInput);
+        assert_eq!(t.read_float(1).unwrap_err(), DbErr::InvalidInput);
+        assert_eq!(t.col_get_value(1).unwrap_err(), DbErr::InvalidInput);
+        assert_eq!(t.col_get_len(1).unwrap_err(), DbErr::InvalidInput);
+    }
+}
+
 #[test]
 fn tuple_strings_floats_and_copy() {
     let meta = |col_type, type_len| ColMeta {
