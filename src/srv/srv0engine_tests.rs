@@ -147,7 +147,7 @@ mod tests {
         // A transaction that writes nothing commits.
         let trx = srv.trx_sys.trx_begin(Default::default()).await.unwrap();
         trx.commit().await.unwrap();
-        srv.commit_log_write().await.unwrap();
+        srv.count_commit_log_write();
         srv.shutdown(SrvShutdown::NoIbufMergePurge).await.unwrap();
         assert!(flushed_lsn(dir.path()) >= lsn);
     }
@@ -451,7 +451,7 @@ mod tests {
             let created = io.log_fsyncs();
             let trx = srv.trx_sys.trx_begin(Default::default()).await.unwrap();
             trx.commit().await.unwrap();
-            srv.commit_log_write().await.unwrap();
+            srv.count_commit_log_write();
             srv.shutdown(SrvShutdown::Normal).await.unwrap();
             let o_dsync = method == FlushMethod::ODsync;
             assert_eq!(io.flags("ib_logfile0").unwrap().sync, o_dsync);

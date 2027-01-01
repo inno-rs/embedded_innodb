@@ -36,7 +36,9 @@ use crate::{
     },
     fut::fut0fut::{FilePages, waiting},
     innodb::innodb0types::{PageNo, UNIV_PAGE_SIZE},
-    lock::{lock0lock::LockSys, lock0trx::IsolationLevel},
+    lock::{
+        lock0lock::LockSys, lock0trx::IsolationLevel, lock0types::LockMode,
+    },
     mtr::mtr0stop::Stop,
     mtr::{
         mtr0env::{PageEnv, PoolStack},
@@ -47,12 +49,14 @@ use crate::{
         read0read_tests::tests::{Row, Rows, insert, modify},
         row0vers::{prev_version_build, row_vers_build_for_consistent_read},
     },
+    row::{row0shuttle_tests::UNLOCKED_EARLY, row0trx::trx_handle},
     tests::test0shuttle::{assert_bug_is_found, assert_bug_shows, check_n},
     trx::{
         trx0purge::{HistoryRetention, PurgeRec, RowPurge, TrxPurge},
         trx0rec::{TRX_UNDO_DEL_MARK_REC, trx_undo_rec_parse},
         trx0rseg::trx_rseg_header_create,
         trx0sys::trx_sysf_create,
+        trx0types::TrxState,
     },
 };
 
@@ -74,6 +78,7 @@ const OWN_HIDDEN: &str = "a transaction doesn't see its own change";
 const REUSED: &str = "the undo page belongs to somebody else";
 const WRONG_RECORDS: &str = "purge got the wrong records";
 const OVERLOOKED: &str = "purge has overlooked a log";
+const WRONG_END: &str = "the end of a transaction is seen in a wrong order";
 
 /// Runs the background work of the pool, which only reads pages, at once.
 #[derive(Debug)]
@@ -444,6 +449,44 @@ fn views_meet_commits() {
                 w.await.unwrap();
             }
             db.check_reads(&reads);
+        })
+    });
+}
+
+/// A transaction that commits leaves the list, releases its locks, closes its
+/// read view, and then can start again. Nobody sees a later one of these
+/// without the earlier ones.
+#[test]
+fn the_end_of_a_transaction_is_seen_in_order() {
+    check_n(SCHEDULES, || {
+        block_on(async {
+            let sys = trx_sys().await;
+            let level = IsolationLevel::RepeatableRead;
+            let trx = sys.trx_begin(level).await.unwrap();
+            trx.assign_read_view().unwrap();
+            insert(&trx, &[0], &[1]).await;
+            let me = trx_handle(&trx);
+            assert!(sys.lock_sys().try_lock_table(&me, 1, LockMode::IX));
+            drop(me);
+            let (sys2, trx2) = (sys.clone(), trx.clone());
+            let watcher = spawn(async move {
+                let has_list = || !sys2.trx_list().is_empty();
+                let has_locks = || sys2.lock_sys().n_locks() != 0;
+                let has_view = || sys2.n_read_views() != 0;
+                let is_begun = || trx2.state() != TrxState::NotStarted;
+                loop {
+                    let ended = !is_begun();
+                    assert!(!ended || !has_view(), "{WRONG_END}: view");
+                    assert!(has_view() || !has_locks(), "{WRONG_END}: locks");
+                    assert!(has_locks() || !has_list(), "{WRONG_END}: list");
+                    if ended {
+                        break;
+                    }
+                    yield_now().await;
+                }
+            });
+            trx.commit().await.unwrap();
+            watcher.await.unwrap();
         })
     });
 }
@@ -944,6 +987,10 @@ pub(crate) const LATE_HINT: &str = "late_hint";
 pub(crate) const LATE_PLACE: &str = "late_place";
 /// A commit counts its log in the history after others can see it.
 pub(crate) const LOG_COUNTED_LATE: &str = "log_counted_late";
+/// A transaction closes its read view before it releases its locks.
+pub(crate) const VIEW_CLOSED_EARLY: &str = "view_closed_early";
+/// A transaction can start again before its read view is closed.
+pub(crate) const VIEW_CLOSED_LATE: &str = "view_closed_late";
 /// Purge chooses the next log without a look at its view, as 1.0.6 does.
 pub(crate) const NO_LIMIT: &str = "no_limit";
 /// A step of purge that has to wait for the next log passes one more log when it
@@ -1045,6 +1092,27 @@ fn planted_late_place_is_found() {
 fn planted_log_counted_late_is_found() {
     let test = concat!(module_path!(), "::purge_meets_commits");
     assert_bug_is_found(test, LOG_COUNTED_LATE, "Corruption");
+}
+
+#[test]
+fn planted_view_closed_early_is_found() {
+    end_test_finds(VIEW_CLOSED_EARLY);
+}
+
+#[test]
+fn planted_view_closed_late_is_found() {
+    end_test_finds(VIEW_CLOSED_LATE);
+}
+
+#[test]
+fn planted_early_release_of_the_locks_is_found() {
+    end_test_finds(UNLOCKED_EARLY);
+}
+
+fn end_test_finds(bug: &str) {
+    let test =
+        concat!(module_path!(), "::the_end_of_a_transaction_is_seen_in_order");
+    assert_bug_is_found(test, bug, WRONG_END);
 }
 
 #[test]

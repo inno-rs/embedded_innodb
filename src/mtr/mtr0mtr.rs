@@ -293,11 +293,25 @@ impl LogSink {
         {
             return l.write_to(l.get_lsn(), false).await;
         }
+        if let Some(r) = self.nothing_to_write(flush_log_at_trx_commit) {
+            return r;
+        }
         match (self, flush_log_at_trx_commit) {
             (LogSink::NoRedo(_), _) => Ok(()),
-            (LogSink::Redo(l), 0) => l.check_not_failed(),
             (LogSink::Redo(l), 2) => l.write_to(l.get_lsn(), false).await,
             (LogSink::Redo(l), _) => l.commit_flush_up_to(l.get_lsn()).await,
+        }
+    }
+
+    /// The result of [`Self::commit_write`], if that writes nothing.
+    pub(crate) fn nothing_to_write(
+        &self,
+        flush_log_at_trx_commit: u64,
+    ) -> Option<Result<(), DbErr>> {
+        match (self, flush_log_at_trx_commit) {
+            (LogSink::NoRedo(_), _) => Some(Ok(())),
+            (LogSink::Redo(l), 0) => Some(l.check_not_failed()),
+            (LogSink::Redo(_), _) => None,
         }
     }
 }

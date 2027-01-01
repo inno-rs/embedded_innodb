@@ -270,7 +270,7 @@ impl Srv {
             return Err(e);
         }
         self.queue_dropped_indexes(&trx, false);
-        self.commit_log_write().await?;
+        self.count_commit_log_write();
         for t in self.dict.tables_lru() {
             self.refresh_row_table(t.id);
         }
