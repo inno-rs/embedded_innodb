@@ -19,14 +19,15 @@ use crate::{
         rem0key::{KeyCol, KeyKind},
     },
     row::row0types::{
-        RecCopy, RowIndex, col_dtype, dfield_bytes, null_field, set_field,
-        tuple_of,
+        RecCopy, RowIndex, StoredKeys, col_dtype, dfield_bytes, null_field,
+        set_field, tuple_of,
     },
 };
 
 /// The column values of a record ([`RowIndex::values`]).
 pub struct Values<'a> {
     rec: &'a RecCopy,
+    /// The key columns whose fields aren't just the values.
     cols: &'a [KeyCol],
     /// The decoded key columns; empty if all can be read in place
     /// ([`KeyCol::raw_value`]).
@@ -50,6 +51,31 @@ impl Values<'_> {
                 None => self.in_place(i, f),
             }
         })
+    }
+
+    /// Calls `set` with the value of each field and its place, the next one of
+    /// `places`. Fields without a place are left out.
+    #[inline(always)]
+    pub(crate) fn copy(
+        &self,
+        places: impl Iterator<Item = usize>,
+        mut set: impl FnMut(
+            usize,
+            Result<Option<&[u8]>, DbErr>,
+        ) -> Result<(), DbErr>,
+    ) -> Result<(), DbErr> {
+        let mut fields = self.rec.fields().zip(places);
+        for (i, (_, (f, dst))) in
+            self.cols.iter().zip(fields.by_ref()).enumerate()
+        {
+            let v = match self.decoded.get(i) {
+                Some(v) => Ok(v.as_deref()),
+                None => self.in_place(i, f),
+            };
+            set(dst, v)?;
+        }
+        // The rest is stored as it is.
+        fields.try_for_each(|(f, dst)| set(dst, Ok(f)))
     }
 
     /// The value in `f`, the stored field `i`.
@@ -132,19 +158,27 @@ impl RowIndex {
         self.keys.iter().enumerate().map(decode).collect()
     }
 
+    /// The values of the key columns of `rec`.
+    #[inline(never)]
+    fn decoded_keys(
+        &self,
+        rec: &RecCopy,
+    ) -> Result<Vec<Option<Vec<u8>>>, DbErr> {
+        self.decode_keys(|i| rec.field(i))
+    }
+
     /// The column values of `rec`.
+    #[inline]
     pub fn values<'a>(
         &'a self,
         rec: &'a RecCopy,
     ) -> Result<Values<'a>, DbErr> {
-        let in_place =
-            self.keys.iter().all(|k| matches!(k.kind, KeyKind::Raw(_)));
-        let decoded = if in_place {
-            Vec::new()
-        } else {
-            self.decode_keys(|i| rec.field(i))?
+        let (cols, decoded): (&[KeyCol], _) = match self.stored_keys {
+            StoredKeys::Values => (&[], Vec::new()),
+            StoredKeys::Unchecked => (&self.keys, Vec::new()),
+            StoredKeys::Encoded => (&self.keys, self.decoded_keys(rec)?),
         };
-        Ok(Values { rec, cols: &self.keys, decoded })
+        Ok(Values { rec, cols, decoded })
     }
 
     /// The first `n` column values, typed as the columns, of a record or

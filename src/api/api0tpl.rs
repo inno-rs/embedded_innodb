@@ -95,11 +95,7 @@ impl Field {
         if let Some(v) = v {
             let to = self.bytes_mut();
             if to.len() == v.len() {
-                // An integer needs no call of `memcpy`.
-                match (to.as_mut_array::<4>(), v.as_array::<4>()) {
-                    (Some(to), Some(v)) => *to = *v,
-                    _ => to.copy_from_slice(v),
-                }
+                copy(to, v);
                 self.is_null = false;
                 return;
             }
@@ -172,6 +168,24 @@ impl Clone for Field {
 
     fn clone_from(&mut self, src: &Self) {
         self.set(src.get());
+    }
+}
+
+/// Copies `v` into `to`, which is as long. For an integer or a system column
+/// this needs no call of `memcpy`: the first and the last four bytes are all.
+#[inline(always)]
+fn copy(to: &mut [u8], v: &[u8]) {
+    let (first, last) = (v.first_chunk::<4>(), v.last_chunk::<4>());
+    if v.len() <= 8
+        && let (Some(first), Some(last)) = (first, last)
+        && let Some(to_first) = to.first_chunk_mut()
+    {
+        *to_first = *first;
+        if let Some(to_last) = to.last_chunk_mut() {
+            *to_last = *last;
+        }
+    } else {
+        to.copy_from_slice(v);
     }
 }
 
@@ -258,6 +272,19 @@ impl Tuple {
     #[inline]
     pub(crate) fn set_raw(&mut self, col: usize, v: Option<&[u8]>) {
         self.fields[col].set_from_record(v);
+    }
+
+    /// The same, unless the tuple doesn't have the column.
+    #[inline(always)]
+    pub(crate) fn set_raw_if_any<E>(
+        &mut self,
+        col: usize,
+        v: std::result::Result<Option<&[u8]>, E>,
+    ) -> std::result::Result<(), E> {
+        if let Some(f) = self.fields.get_mut(col) {
+            f.set_from_record(v?);
+        }
+        Ok(())
     }
 
     /// The same for a value of its own.

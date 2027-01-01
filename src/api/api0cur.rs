@@ -2059,13 +2059,13 @@ fn copy_columns(
     tuple: &mut Tuple,
 ) -> Result<()> {
     let values = ri.values(rec)?;
-    let by_col = tuple.kind() == TupleKind::Row;
-    let n = tuple.n_cols();
-    for (i, (v, col_no)) in values.iter().zip(ri.col_nos()).enumerate() {
-        let dst = if by_col { *col_no } else { i };
-        if dst < n {
-            tuple.set_raw(dst, v?);
-        }
+    let col_nos = ri.col_nos();
+    if tuple.kind() == TupleKind::Row {
+        let places = col_nos.iter().copied();
+        values.copy(places, |dst, v| tuple.set_raw_if_any(dst, v))?;
+    } else {
+        let places = 0..col_nos.len();
+        values.copy(places, |dst, v| tuple.set_raw_if_any(dst, v))?;
     }
     Ok(())
 }

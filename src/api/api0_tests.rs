@@ -538,6 +538,13 @@ fn a_tuple_takes_the_values_of_records() {
         t.set_raw(0, v);
         assert_eq!(t.col_get_value(0).unwrap(), v);
     }
+    let bytes: Vec<u8> = (1..=80).collect();
+    for len in 0..=40 {
+        for v in [&bytes[..40], &bytes[40..]] {
+            t.set_raw(0, Some(&v[..len]));
+            assert_eq!(t.col_get_value(0).unwrap(), Some(&v[..len]));
+        }
+    }
 }
 
 fn test_engine() -> Arc<EngineInner> {
