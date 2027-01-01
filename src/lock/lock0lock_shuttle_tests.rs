@@ -19,8 +19,8 @@ use shuttle_tokio::{
 
 use super::*;
 use crate::{
-    lock::lock0trx::LockTrx,
-    tests::test0shuttle::{assert_bug_is_found, check},
+    lock::lock0trx::{LockTrx, TableLocks},
+    tests::test0shuttle::{assert_bug_is_found, assert_bug_shows, check},
 };
 
 const TABLE: u64 = 1;
@@ -30,6 +30,7 @@ const REC: usize = 4;
 struct TestTrx {
     id: u64,
     undo_no: u64,
+    table_locks: TableLocks,
 }
 
 impl LockTrx for TestTrx {
@@ -40,10 +41,18 @@ impl LockTrx for TestTrx {
     fn undo_no(&self) -> u64 {
         self.undo_no
     }
+
+    fn table_locks(&self) -> Option<&TableLocks> {
+        Some(&self.table_locks)
+    }
 }
 
 fn trx(id: u64) -> TrxHandle {
-    Arc::new(TestTrx { id, undo_no: 0 })
+    trx_with(id, 0)
+}
+
+fn trx_with(id: u64, undo_no: u64) -> TrxHandle {
+    Arc::new(TestTrx { id, undo_no, table_locks: TableLocks::default() })
 }
 
 fn page() -> PageRef {
@@ -112,7 +121,7 @@ async fn run_transactions(sys: &LockSys) -> Vec<Result<(), DbErr>> {
     for id in 1..=3 {
         // The transaction with the fewest changes becomes the victim.
         let undo_no = thread_rng().gen_range(0..3);
-        let t: TrxHandle = Arc::new(TestTrx { id, undo_no });
+        let t = trx_with(id, undo_no);
         let (sys, held) = (sys.clone(), held.clone());
         tasks.push(spawn(async move {
             let r = lock_some(&sys, &t, &held).await;
@@ -443,9 +452,83 @@ fn each_circle_is_found() {
     check(|| block_on(a_circle()));
 }
 
+const WRONG_MEMORY: &str = "still or already knows of its lock";
+
+/// Three transactions lock a table in any mode, and ask for the lock once more.
+/// Whoever has got one looks at what the others know of theirs.
+async fn what_they_know() {
+    let sys = LockSys::new();
+    let all: Arc<Vec<_>> = Arc::new((1..=3).map(trx).collect());
+    let mut tasks = Vec::new();
+    for t in all.iter().cloned() {
+        let (sys, all) = (sys.clone(), all.clone());
+        tasks.push(spawn(async move {
+            use LockMode::{IS, IX, S, X};
+            for _ in 0..2 {
+                let mode = [IS, IX, S, X][thread_rng().gen_range(0..4)];
+                sys.lock_table_wait(&t, TABLE, mode).await.unwrap();
+                for other in all.iter().filter(|o| o.id() != t.id()) {
+                    for m in [IS, IX, S, X].into_iter().filter(|m| {
+                        // A weaker one that it has can be compatible.
+                        !m.compatible(mode)
+                    }) {
+                        assert!(
+                            !sys.knows_table_lock(other, TABLE, m),
+                            "{} {WRONG_MEMORY}: {m}, and {} has {mode}",
+                            other.id(),
+                            t.id()
+                        );
+                    }
+                }
+                assert!(sys.knows_table_lock(&t, TABLE, mode));
+                yield_now().await;
+                assert!(sys.try_lock_table(&t, TABLE, mode));
+                sys.validate().unwrap();
+                sys.release(t.id());
+                assert!(!sys.knows_table_lock(&t, TABLE, IS));
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert_empty(&sys);
+}
+
+#[test]
+fn nobody_knows_of_a_lock_that_it_lacks() {
+    check(|| block_on(what_they_know()));
+}
+
 // -------------------------------------------------------------------
 // Bugs planted on purpose, to show that Shuttle finds such things.
 // -------------------------------------------------------------------
+
+/// A transaction notes a lock on a table that it still waits for.
+pub(super) const NOTED_TOO_EARLY: &str = "table_lock_noted_too_early";
+/// It forgets its locks only after others can have got theirs.
+pub(super) const FORGOTTEN_LATE: &str = "table_lock_forgotten_late";
+
+pub(super) fn release_and_forget_late(sys: &LockSys, trx_id: TrxId) {
+    let mut st = sys.shared.state.lock();
+    let Some(e) = st.trxs.get_mut(&trx_id) else { return };
+    // This one has no memory.
+    let t = std::mem::replace(&mut e.trx, Arc::new(TrxById(trx_id.0)));
+    st.release(trx_id);
+    drop(st);
+    if let Some(noted) = t.table_locks() {
+        noted.clear();
+    }
+}
+
+#[test]
+fn planted_mistakes_of_the_memory_are_found() {
+    let test =
+        concat!(module_path!(), "::nobody_knows_of_a_lock_that_it_lacks");
+    // `LockState::validate` can see the first one earlier.
+    assert_bug_shows(test, NOTED_TOO_EARLY, &[WRONG_MEMORY, "lock on table"]);
+    assert_bug_is_found(test, FORGOTTEN_LATE, WRONG_MEMORY);
+}
 
 /// `LockState::may_be_waited_for` forgets those who wait for a table.
 pub(super) const TABLE_WAIT_OVERLOOKED: &str = "table_wait_overlooked";

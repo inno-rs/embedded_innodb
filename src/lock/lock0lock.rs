@@ -900,6 +900,7 @@ impl LockState {
         self.reset_lock_and_trx_wait(id);
         let trx_id = self.lock(id).trx_id;
         trace!(trx = %trx_id, lock = %id, "lock wait ends");
+        self.remember_table_lock(id);
         if self.trx(trx_id).lock_wait {
             self.end_lock_wait(trx_id);
         }
@@ -1187,7 +1188,22 @@ impl LockState {
         if type_mode & LOCK_WAIT != 0 {
             self.set_lock_and_trx_wait(id, trx_id);
         }
+        self.remember_table_lock(id);
         id
+    }
+
+    /// Notes the lock in its transaction, if it is on a table and granted.
+    fn remember_table_lock(&self, id: LockId) {
+        let lock = self.lock(id);
+        let waits = lock.is_wait();
+        #[cfg(all(test, innodb_shuttle))]
+        let waits = waits && !bug_is_planted(shuttle_tests::NOTED_TOO_EARLY);
+        if let LockKind::Table { table_id } = lock.kind
+            && !waits
+            && let Some(noted) = self.trx(lock.trx_id).trx.table_locks()
+        {
+            noted.add(table_id, lock.mode());
+        }
     }
 
     /// `lock_table_remove_low`.
@@ -1196,6 +1212,11 @@ impl LockState {
         let LockKind::Table { table_id } = lock.kind else {
             unreachable!("not a table lock");
         };
+        if !lock.is_wait()
+            && let Some(noted) = self.trx(lock.trx_id).trx.table_locks()
+        {
+            noted.remove(table_id, lock.mode());
+        }
         let queue = self.tables.get_mut(&table_id).expect("table has locks");
         let pos = queue.iter().position(|l| *l == id).expect("lock in queue");
         queue.remove(pos);
@@ -1508,6 +1529,9 @@ impl LockState {
         let Entry::Occupied(trx) = self.trxs.entry(trx_id) else {
             return true;
         };
+        if let Some(noted) = trx.get().trx.table_locks() {
+            noted.clear();
+        }
         let &[id] = trx.get().locks.as_slice() else { return false };
         let lock = &self.locks[&id];
         let LockKind::Table { table_id } = lock.kind else { return false };
@@ -1704,6 +1728,15 @@ impl LockState {
                 if lock.trx_id != *trx_id {
                     return Err(format!("lock {id} in wrong trx list"));
                 }
+            }
+            if let Some(noted) = entry.trx.table_locks() {
+                noted.check(|table, mode| {
+                    entry.locks.iter().map(|id| self.lock(*id)).any(|l| {
+                        !l.is_rec()
+                            && !l.is_wait()
+                            && (l.table_id(), l.mode()) == (table, mode)
+                    })
+                })?;
             }
             let waiting: Vec<_> = entry
                 .locks
@@ -2073,6 +2106,9 @@ impl LockSys {
     /// for ever.
     pub(crate) fn forget_trxs(&self) {
         let forget = |(id, e): (&TrxId, &mut TrxEntry)| {
+            if let Some(noted) = e.trx.table_locks() {
+                noted.clear();
+            }
             std::mem::replace(&mut e.trx, Arc::new(TrxById(id.0)))
         };
         // Dropped only when the mutex is free again: a transaction can be the
@@ -2121,11 +2157,41 @@ impl LockSys {
         if flags & BTR_NO_LOCKING_FLAG != 0 {
             return Ok(LockStatus::Granted);
         }
+        if self.knows_table_lock(trx, table_id, mode) {
+            return Ok(LockStatus::Granted);
+        }
         let mut st = self.shared.state.lock();
         let trx_id = st.admit(trx)?;
         let req = st.lock_table(trx_id, table_id, mode)?;
         drop(st);
         Ok(self.status(trx_id, req))
+    }
+
+    /// Whether the transaction knows, without the mutex, that it has a lock on
+    /// the table that is at least as strong as `mode`.
+    fn knows_table_lock(
+        &self,
+        trx: &TrxHandle,
+        table_id: u64,
+        mode: LockMode,
+    ) -> bool {
+        let knows = || {
+            let noted = trx.table_locks();
+            noted.is_some_and(|noted| noted.has(table_id, mode))
+        };
+        // A transaction that has ended gets an error from `admit`.
+        let r = !trx.has_ended() && knows();
+        // Somebody can drop the table meanwhile, so it looks once more.
+        #[cfg(all(test, not(innodb_shuttle)))]
+        if r {
+            let st = self.shared.state.lock();
+            assert!(
+                !knows() || st.table_has(trx.id(), table_id, mode),
+                "trx {} has no {mode} lock on table {table_id}",
+                trx.id()
+            );
+        }
+        r
     }
 
     /// [`LockSys::lock_table`], waiting as long as needed.
@@ -2163,6 +2229,9 @@ impl LockSys {
         table_id: u64,
         mode: LockMode,
     ) -> bool {
+        if self.knows_table_lock(trx, table_id, mode) {
+            return true;
+        }
         let mut st = self.shared.state.lock();
         let Ok(trx_id) = st.admit(trx) else { return false };
         let other =
@@ -2228,8 +2297,13 @@ impl LockSys {
                 && matches!(l.mode(), LockMode::S | LockMode::X)
             {
                 l.trx_id = to;
+                let mode = l.mode();
                 st.trx_mut(from).locks.retain(|i| *i != id);
                 st.trx_mut(to).locks.push(id);
+                if let Some(noted) = st.trx(from).trx.table_locks() {
+                    noted.remove(table_id, mode);
+                }
+                st.remember_table_lock(id);
             }
         }
     }
@@ -2645,6 +2719,10 @@ impl LockSys {
     /// at commit or rollback and grants waiters in FIFO order. Also
     /// drops the lock system's state for the transaction.
     pub fn release(&self, trx_id: TrxId) {
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::FORGOTTEN_LATE) {
+            return shuttle_tests::release_and_forget_late(self, trx_id);
+        }
         self.shared.state.lock().release(trx_id);
     }
 

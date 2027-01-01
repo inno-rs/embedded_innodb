@@ -19,7 +19,7 @@ use super::*;
 use crate::{
     innodb::innodb0types::{PageId, TrxId},
     lock::{
-        lock0trx::{IsolationLevel, LockTrx, TrxHandle},
+        lock0trx::{IsolationLevel, LockTrx, TableLocks, TrxHandle},
         lock0types::{
             LOCK_GAP, LOCK_INSERT_INTENTION, LOCK_ORDINARY, LOCK_REC,
             LOCK_REC_NOT_GAP, LOCK_TABLE, LOCK_WAIT, LockIndex, LockMode,
@@ -36,6 +36,7 @@ struct TestTrx {
     id: TrxId,
     undo_no: AtomicU64,
     iso: IsolationLevel,
+    table_locks: TableLocks,
 }
 
 impl LockTrx for TestTrx {
@@ -50,6 +51,10 @@ impl LockTrx for TestTrx {
     fn isolation_level(&self) -> IsolationLevel {
         self.iso
     }
+
+    fn table_locks(&self) -> Option<&TableLocks> {
+        Some(&self.table_locks)
+    }
 }
 
 fn trx(id: u64) -> TrxHandle {
@@ -57,7 +62,12 @@ fn trx(id: u64) -> TrxHandle {
 }
 
 fn trx_with(id: u64, undo_no: u64, iso: IsolationLevel) -> TrxHandle {
-    Arc::new(TestTrx { id: TrxId(id), undo_no: AtomicU64::new(undo_no), iso })
+    Arc::new(TestTrx {
+        id: TrxId(id),
+        undo_no: AtomicU64::new(undo_no),
+        iso,
+        table_locks: TableLocks::default(),
+    })
 }
 
 const TABLE: u64 = 1;
@@ -761,6 +771,107 @@ fn table_has_stronger_lock() {
     }
     assert_eq!(sys.table_locks(TABLE).len(), 1);
     assert!(!sys.table_has(trx(2).id(), TABLE, LockMode::IS));
+}
+
+/// Each transaction knows exactly the locks that it has on the tables 1 to 4.
+fn know_what_they_have(sys: &LockSys, trxs: &[&TrxHandle]) {
+    for t in trxs {
+        for table in 1..=4 {
+            let granted = sys.table_locks(table).into_iter();
+            let granted = granted.filter(|l| !l.is_waiting());
+            let own: Vec<_> = granted.filter(|l| l.trx_id == t.id()).collect();
+            for m in (0..5).map(LockMode::from_type_mode) {
+                assert_eq!(
+                    sys.knows_table_lock(t, table, m),
+                    own.iter().any(|l| l.mode().stronger_or_eq(m)),
+                    "trx {}, table {table}, {m}",
+                    t.id()
+                );
+            }
+        }
+    }
+    valid(sys);
+}
+
+#[test]
+fn a_transaction_knows_its_table_locks() {
+    use LockMode::{AutoInc, IS, IX, S, X};
+    let sys = sys();
+    let (a, b, c) = (trx(1), trx(2), trx(3));
+    let all = [&a, &b, &c];
+    for m in [IS, IX, AutoInc] {
+        granted(sys.lock_table(0, &a, TABLE, m));
+        know_what_they_have(&sys, &all);
+    }
+    for (table, m) in [(2, S), (3, X), (4, IX)] {
+        assert!(sys.try_lock_table(&a, table, m));
+        know_what_they_have(&sys, &all);
+    }
+    // There is no room for a fifth table. It has the lock nevertheless.
+    granted(sys.lock_table(0, &a, 5, X));
+    assert!(!sys.knows_table_lock(&a, 5, X) && sys.table_has(a.id(), 5, X));
+    assert!(sys.try_lock_table(&a, 5, IX));
+    assert_eq!(sys.table_locks(5).len(), 1);
+
+    // Nobody knows of a lock that it waits for.
+    let w = waiting(sys.lock_table(0, &b, 3, IX));
+    assert!(!sys.try_lock_table(&c, 3, IS));
+    know_what_they_have(&sys, &all);
+    drop(w);
+    know_what_they_have(&sys, &all);
+    let w = waiting(sys.lock_table(0, &b, 3, IX));
+    sys.hand_over_table_locks(a.id(), &c, 3);
+    assert!(sys.knows_table_lock(&c, 3, X));
+    know_what_they_have(&sys, &all);
+    assert!(sys.is_waiting(b.id()));
+    sys.release(c.id());
+    assert!(sys.knows_table_lock(&b, 3, IX));
+    know_what_they_have(&sys, &all);
+    drop(w);
+
+    // TRUNCATE leaves the locks on the table, and DROP removes them.
+    sys.remove_all_on_table(4, false);
+    assert!(sys.knows_table_lock(&a, 4, IX));
+    sys.remove_all_on_table(4, true);
+    assert!(!sys.knows_table_lock(&a, 4, IS));
+    know_what_they_have(&sys, &all);
+    // Now there is room for another one.
+    granted(sys.lock_table(0, &a, 6, S));
+    assert!(sys.knows_table_lock(&a, 6, S));
+    for t in all {
+        sys.release(t.id());
+        know_what_they_have(&sys, &all);
+        assert!(!sys.knows_table_lock(t, 6, IS));
+    }
+}
+
+/// The victim of a deadlock loses the request, and keeps what it had.
+#[test]
+fn a_victim_knows_only_what_it_has_left() {
+    use LockMode::{S, X};
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    granted(sys.lock_table(0, &a, 1, S));
+    granted(sys.lock_table(0, &b, 2, S));
+    let w = waiting(sys.lock_table(0, &a, 2, X));
+    let r = sys.lock_table(0, &b, 1, X);
+    assert!(matches!(r, Err(DbErr::Deadlock)) || !sys.is_waiting(a.id()));
+    know_what_they_have(&sys, &[&a, &b]);
+    assert!(sys.knows_table_lock(&a, 1, S));
+    assert!(sys.knows_table_lock(&b, 2, S));
+    drop((w, r));
+    know_what_they_have(&sys, &[&a, &b]);
+}
+
+/// A client can ask for `LOCK_NONE` ([`LockMode::compatible`]).
+#[test]
+fn a_lock_without_a_mode_is_not_noted() {
+    let sys = sys();
+    let a = trx(1);
+    granted(sys.lock_table(0, &a, TABLE, LockMode::None));
+    know_what_they_have(&sys, &[&a]);
+    sys.release(a.id());
+    know_what_they_have(&sys, &[&a]);
 }
 
 #[test]

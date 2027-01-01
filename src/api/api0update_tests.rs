@@ -259,6 +259,43 @@ async fn the_lock_on_the_table_comes_before_a_busy_leaf() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// A transaction knows its lock on the table from the first time on, also
+/// after a rollback to a savepoint, and no longer when it has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transaction_remembers_its_lock_on_the_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let id = e.table_get_id("db/t").await.unwrap().0;
+    for commits in [true, false] {
+        let trx = begin(&e).await;
+        let itrx = trx.itrx().unwrap().clone();
+        let knows = || itrx.table_locks.has(id, LockMode::IX);
+        assert!(!knows());
+        let mut c = open(&e, &trx, "db/t").await;
+        assert!(knows());
+        trx.savepoint_take(b"s").await.unwrap();
+        let old = at(&mut c, 4000).await;
+        Change::Set(7).on(&mut c, &old).await.unwrap();
+        drop(c);
+        trx.savepoint_rollback(Some(b"s")).await.unwrap();
+        assert!(knows());
+        let mut c = open(&e, &trx, "db/t").await;
+        let old = at(&mut c, 4010).await;
+        assert_eq!(Change::Set(8).try_on(&mut c, &old), Some(true));
+        drop(c);
+        if commits {
+            trx.commit().await.unwrap();
+        } else {
+            trx.rollback().await.unwrap();
+        }
+        assert!(!knows());
+    }
+    let rows = rows(&e, "db/t").await;
+    assert!(rows.contains(&(4000, 60, 4000u32 as u8)));
+    assert!(rows.contains(&(4010, 60, 8)));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// Calls `f` when it is dropped.
 fn scopeguard<F: FnMut()>(f: F) -> impl Drop {
     struct Guard<F: FnMut()>(F);
