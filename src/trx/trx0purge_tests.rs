@@ -636,7 +636,8 @@ mod tests {
         prepared[1].commit().await.unwrap();
         purge.run_until_idle(&mut row).await.unwrap();
         // Their own logs come after all others, with the numbers of the commits.
-        assert_eq!(row.keys()[4..6], [[6], [7]]);
+        let all = [[0], [1], [3], [4], [6], [7], [2], [5]];
+        assert_eq!(row.keys(), all);
         assert_eq!(oldest_logs(&sys), []);
         check_space(&sys).await;
     }

@@ -53,7 +53,15 @@ use innodb::{
         TblFmt, TrxLevel as RTrxLevel,
     },
     buf::pool::PoolImpl,
-    fut::fut0fut::waiting,
+    fut::{
+        fut0fut::{FilePages, waiting},
+        fut0lst::FilAddr,
+    },
+    page::page0types::PageWrite,
+    trx::{
+        trx0rseg::RsegHeader,
+        trx0undo::{TRX_UNDO_DEL_MARKS, TRX_UNDO_HISTORY_NODE},
+    },
 };
 use innodb_oracle::{
     ColAttr, ColType, Cursor, IbErr, LockMode, Oracle, SearchMode,
@@ -825,6 +833,88 @@ fn ours_first(root: &Path, imp: PoolImpl, rt: &tokio::runtime::Runtime) {
     );
 }
 
+/// Says in the header of every log in the history that purge must look at its
+/// records. Returns in how many it didn't say so.
+async fn mark_history(e: &Engine) -> usize {
+    let srv = e.srv().unwrap();
+    let sys = &srv.trx_sys;
+    let mut n = 0;
+    for &id in sys.rseg_ids() {
+        let page_no = sys.rseg(id).unwrap().lock().page_no;
+        let mut m = srv.io.mtr().await.unwrap();
+        n += waiting(&mut m, |io| {
+            let rseg = RsegHeader::new_checked(io.try_page(0, page_no)?)?;
+            let mut node = rseg.history().first();
+            let mut n = 0;
+            while !node.is_null() {
+                let mut p = io.try_page_mut(0, node.page_no)?;
+                let next = FilAddr::read(p.as_ref(), node.off() + 6);
+                let at = node.off() - TRX_UNDO_HISTORY_NODE;
+                let at = at + TRX_UNDO_DEL_MARKS;
+                n += usize::from(p.as_ref()[at..at + 2] == [0, 0]);
+                p.write_u16(at, 1);
+                node = next;
+            }
+            Ok(n)
+        })
+        .await
+        .unwrap();
+        m.commit().await.unwrap();
+    }
+    n
+}
+
+/// A transaction that we have recovered and that commits then, says in the
+/// header of its log that purge must look at the records, also if none of them
+/// needs it. 1.0.6 passes them.
+fn ours_marked(root: &Path, imp: PoolImpl, rt: &tokio::runtime::Runtime) {
+    let ctx = format!("ours marked, {imp:?}");
+    let dir = root.join(format!("ours_marked_{imp:?}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let s = Step { create: true, commit: Some(0), open: None, clean: true };
+    rt.block_on(r_step(&dir, imp, s, &ctx));
+    let mut models = models_after(&[0]);
+    rt.block_on(async {
+        let e = Engine::startup_with_pool(
+            config_in(&dir),
+            Some("Barracuda"),
+            Some(imp),
+        )
+        .await
+        .unwrap();
+        // Purge must leave the logs to 1.0.6.
+        let old = e.trx_begin(RTrxLevel::RepeatableRead).await.unwrap();
+        let name = table(TABLES[0]);
+        let mut c = e.open_table(&name, Some(&old)).await.unwrap();
+        c.first().await.unwrap();
+        drop(c);
+        for (t, m) in TABLES.iter().zip(&mut models) {
+            for id in 0..60 {
+                let op = [match id % 10 {
+                    0 => Op::Delete(id),
+                    _ => Op::Update(id, 1, true),
+                }];
+                let trx =
+                    e.trx_begin(RTrxLevel::RepeatableRead).await.unwrap();
+                r_run(&e, &trx, &table(t), m, &op).await.unwrap();
+                trx.commit().await.unwrap();
+                apply(m, &op);
+            }
+        }
+        let n = mark_history(&e).await;
+        assert!(n > 60, "{ctx}: {n}");
+        // See `r_step`.
+        let srv = e.srv().unwrap();
+        srv.log.make_checkpoint_at(&srv.stack.pool, None, true).await.unwrap();
+        std::mem::forget(old);
+        e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    });
+    let s = Step { create: false, commit: None, open: None, clean: true };
+    check(&ctx, "C", &run_c(&dir, s), &models, true);
+    let got = rt.block_on(r_step(&dir, imp, s, &ctx));
+    check(&ctx, "we", &got, &models, false);
+}
+
 /// Runs `chain` on both buffer pools.
 fn on_both_pools(chain: fn(&Path, PoolImpl, &tokio::runtime::Runtime)) {
     let root = tempfile::tempdir().unwrap();
@@ -852,4 +942,12 @@ fn our_files_are_shared_through_crashes() {
         return;
     }
     on_both_pools(ours_first);
+}
+
+#[test]
+fn c_purges_our_logs_that_say_too_much() {
+    if rerun_in(&[TYPED], "c_purges_our_logs_that_say_too_much") {
+        return;
+    }
+    on_both_pools(ours_marked);
 }

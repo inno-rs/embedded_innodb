@@ -57,6 +57,12 @@ transactions in memory, reacquire their implicit locks, and roll them back using
 their undo logs. Transactions in *prepared* state (XA) are left for the user to
 resolve. Committed transactions' leftover undo goes to purge.
 
+When a prepared transaction that was recovered commits, purge looks at each record of its
+update undo log. While a transaction runs, the engine remembers in memory whether its log
+has anything for purge, and a restart loses that. 1.0.6 then assumes that there is nothing:
+deleted rows, old entries of secondary indexes and the pages of replaced long values stay
+forever. MySQL 5.7 and 8.0 do the same, and MariaDB 10.6 always looks at the log.
+
 Transactions with DDL are rolled back before the database opens, the others in the
 background. Until then an open or prepared transaction has `IX` locks on all tables that
 it changed, so nobody can create or drop an index on them or truncate them. (1.0.6 has no
