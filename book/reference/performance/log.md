@@ -22,6 +22,8 @@ engine, one from YCSB A, D, E and F and one from TPC-C itself. The one from YCSB
 For the costs, `callgrind` counted 500 transactions of one kind after 200 others, with one thread and simulated caches of 32 KB for code and for data. An instruction belongs to the innermost function of the engine that it
 was compiled from, and that of a library to the part that called it. The allocator is a part of its own here, together with the memory heaps of 1.0.6. In the
 [entry about an insert](#2027-01-01--an-insert-and-a-copy-part-by-part-901), it belongs to the parts that call it, so the parts of the two entries can't be compared one by one.
+`callgrind` goes on counting calls while it is switched off for the first 200 transactions. So the instructions and misses are those of 500 transactions, but the calls of `malloc` those of all 700, and each is divided
+by its own number.
 
 Transactions per second in the normal mix, the median of five runs. The runs of a program are between 1 and 3 % apart:
 
@@ -69,7 +71,7 @@ The parts of a transaction, as the mean of the normal mix, both engines with the
 - **The instructions** explain the smaller part of the gap. In the mix, a transaction needs 23 % more of them than in 1.0.6, but 62 % more time: 225 instead of 139 microseconds.
 - **The misses** are the larger difference. A transaction misses the cache for code 3.1 times as often, the one for data 2.3 times as often, and takes 1.7 times as many wrong branches. The misses for code are spread over hundreds of
   functions in all parts, and we have found no single place for them. That they cost most of the additional time is a conclusion from the counts. It wasn't measured with the counters of the processor.
-- **The C layer and the allocator** make up 79 % of the additional instructions, 118 985 of 150 079. This engine calls `malloc` 1 391 times for each transaction of the mix and 1.0.6 464 times. In a new order, about half of the calls
+- **The C layer and the allocator** make up 79 % of the additional instructions, 118 985 of 150 079. This engine calls `malloc` 993 times for each transaction of the mix and 1.0.6 331 times. In a new order, about half of the calls
   come from tuples: one is allocated for each row that is read, and its fields get their memory one by one when the caller sets them. The C layer also has the most additional misses, both for code and for data.
 - **The other parts** add 31 094 instructions together. The buffer pool, the dictionary and the pages take fewer here. The row, the log, the undo record, the lock table and the tree take more.
 - **Delivery and stock level** are only 8 % of the transactions, but 38 % of our instructions. Stock level reads many rows and has the largest difference, 59 % more instructions than in 1.0.6. There the pages cost more as well,
@@ -79,7 +81,7 @@ The parts of a transaction, as the mean of the normal mix, both engines with the
 
 |State|transactions per second in the mix|instructions|in the C layer|in the allocator|calls of `malloc`|
 |---|---:|---:|---:|---:|---:|
-| before, e1a04b4a | 4 435 | 773 366 | 149 113 | 123 915 | 1 473 |
+| before, e1a04b4a | 4 435 | 773 366 | 149 113 | 123 915 | 1 052 |
 | after | not measured yet | | | | |
 
 **Not measured:** several threads, the work that other threads do for a transaction, and a processor's own way of loading code and data ahead, which `callgrind` doesn't simulate.
