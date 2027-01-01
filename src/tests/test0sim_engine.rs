@@ -1481,7 +1481,7 @@ mod tests {
     fn child() {
         let Some(seed) = env(RUN_ENV) else { return };
         let opts = opts_from_env();
-        use_one_processor(seed);
+        use_one_processor();
         // A panic in any task ends the run.
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -2100,7 +2100,7 @@ mod tests {
             })
             .collect();
         for t in tasks {
-            let end = tokio::time::timeout(Duration::from_secs(10), t).await;
+            let end = tokio::time::timeout(Duration::from_secs(60), t).await;
             end.expect("a checkpoint takes forever").unwrap();
         }
         drop(srv);

@@ -3,7 +3,7 @@
 //! its seed, if the process runs nothing else, has one processor
 //! ([`use_one_processor`]) and takes its random bytes from [`getrandom`].
 
-use std::path::Path;
+use std::{io::Read, path::Path};
 
 use parking_lot::Mutex;
 
@@ -113,7 +113,16 @@ impl Machine {
 
 /// Binds this process to one processor. The engine sizes some of its
 /// tables by their number, and a run must be the same on any machine.
-pub fn use_one_processor(seed: u64) {
+///
+/// It is a random one: if the seed decided, all tests that run the same few
+/// seeds at once would share a processor, and get almost no time. The bytes
+/// don't come from [`getrandom`], which can be simulated.
+pub fn use_one_processor() {
+    let mut random = [0; 8];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut random))
+        .unwrap();
+    let random = usize::from_ne_bytes(random);
     let size = size_of::<libc::cpu_set_t>();
     // SAFETY: the set is plain bytes and `size` is its size.
     unsafe {
@@ -123,7 +132,7 @@ pub fn use_one_processor(seed: u64) {
             .filter(|c| libc::CPU_ISSET(*c, &all))
             .collect();
         let mut one: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_SET(ours[seed as usize % ours.len()], &mut one);
+        libc::CPU_SET(ours[random % ours.len()], &mut one);
         assert_eq!(libc::sched_setaffinity(0, size, &one), 0);
     }
     assert_eq!(std::thread::available_parallelism().unwrap().get(), 1);
