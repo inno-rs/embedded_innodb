@@ -33,15 +33,21 @@ A delete only sets the mark of the record, so the size doesn't matter for it.
 |---|---|---|
 | 1 | Take the turn of the transaction, check its state and the table, and find the columns that differ | rows that the cursor has read ahead are forgotten, which the ordinary way does as well |
 | 2 | Reserve room in the log files | nothing: a guard gives it back |
-| 3 | Latch the stored page exclusively. Its modify clock must be the stored one | nothing: the latch is released |
-| 4 | Check the record: the delete mark, values outside the page, the sizes | nothing: it only reads |
-| 5 | If this is the first change of the transaction: get an id, and the IX lock on the table | the id and the lock, which the ordinary way needs as well |
+| 3 | If this is the first change of the transaction: get an id, and the IX lock on the table | the id and the lock, which the ordinary way needs as well |
+| 4 | Latch the stored page exclusively. Its modify clock must be the stored one | nothing: the latch is released |
+| 5 | Check the record: the delete mark, values outside the page, the sizes | nothing: it only reads |
 | 6 | Look for others who have the row | nothing: no request is put in the queue |
 | 7 | Compare the definition of the table with that of the cursor | nothing |
 | 8 | Reserve room in the log buffer | nothing: a guard gives it back |
 | 9 | Take the mutexes of the undo logs and of the rollback segment, latch the last undo page exclusively, and check that the record fits | nothing: they are released |
 
 Some of these steps need an explanation.
+
+**The id and the lock on the table (3).** At first these came after the page was latched and the record was checked, so that a
+change that wasn't possible left nothing behind. But they need the mutexes of the transaction list and of the lock table, which all threads want, and if the
+row is popular, many others wait for its page meanwhile. Now they come first. So a transaction can have an id and the IX lock
+although its change then fails, for instance because the row is deleted. With the ordinary way that was always so, and as there, the
+lock stays until the transaction ends.
 
 **Others who have the row (6).** There are two kinds of locks. If the last change of the record is by a transaction that is still
 active, that one has an implicit lock. And there can be locks in the table of locks. The answer to both stays valid as long as the
@@ -91,6 +97,7 @@ A search with a lock on its row, and every change, need an intention lock on the
 
 - For each latch, mutex and reservation of the first half, a test makes just this one fail, for an update and for a delete. The result is
   `None`, the pages, the locks, the log and the undo log are unchanged, and after that the short way makes the change.
+- If the leaf is latched by somebody else, the transaction has its id and its lock on the table already.
 - Each of the rarer changes returns `None`, and the ordinary way makes it or finds the error.
 - Others have the row in four ways: with a lock, with a change of their own, as a waiter, and with a lock on the gap. The first two
   take the ordinary way, which waits.
