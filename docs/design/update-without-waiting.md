@@ -1,6 +1,6 @@
 # An update or a delete without waiting
 
-Status: **implemented** for tables with only a clustered index, part of [#901](https://github.com/inno-rs/inno-rs/issues/901). It continues
+Status: **implemented**, part of [#901](https://github.com/inno-rs/inno-rs/issues/901). It continues
 [an insert without waiting](insert-without-waiting.md), and uses its two halves: the first one decides
 and may return `None`, and the second one changes pages and never waits.
 
@@ -18,8 +18,9 @@ after `None`. The async functions do the same.
 
 The short way returns `None` unless all of this holds:
 
-- The table has only its clustered index, with a primary key, no foreign key in either direction, and isn't compressed.
-- An update changes no column of the key, and every new value takes as many bytes as the old one. So the record is changed in place.
+- The table has a primary key and no foreign key in either direction, and isn't compressed.
+- A delete: the table has no other index, because the entries of the row there must be marked as well.
+- An update changes no column of the primary key or of another index, and every new value takes as many bytes as the old one. So the record is changed in place.
 - The row has no value that is stored outside the page.
 - The row isn't marked as deleted. If it is, the ordinary way returns the error.
 - Purge doesn't ask for a delay.

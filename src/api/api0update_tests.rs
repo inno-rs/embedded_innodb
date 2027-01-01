@@ -13,7 +13,7 @@ use super::{
     api0force_tests,
     api0insert_tests::{
         Kind, LIMIT, Planted, begin, create, fill, insert, leaf_of, log,
-        open as open_ix, page, pages, start, state,
+        open as open_ix, page, pages, set_w, start, state,
     },
     api0meet_tests::constraint,
     api0prefix_tests::create_index,
@@ -38,6 +38,7 @@ fn row(c: &Cursor<'_>, a: u32, len: usize, v: u8) -> Tuple {
     let mut t = c.clust_read_tuple_create();
     t.write_u32(0, a).unwrap();
     t.col_set_value(1, Some(&vec![v; len])).unwrap();
+    set_w(&mut t, a);
     t
 }
 
@@ -464,6 +465,66 @@ async fn rarer_changes_take_the_ordinary_way() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// If the table has another index, an update takes the short way only if it
+/// leaves the column of that index alone, and a delete never does. The index
+/// then finds the rows as they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_beside_another_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    fill(&e, "db/beside", Kind::Beside).await;
+    let trx = begin(&e).await;
+    let mut c = open(&e, &trx, "db/beside").await;
+    // Only these have a 69 in the index in the end.
+    let mut moved = [4000, 4010].map(|a| (a, 0));
+    for (a, v) in &mut moved {
+        let old = at(&mut c, *a).await;
+        *v = *a as u8 + 1;
+        let new = row(&c, *a, 60, *v);
+        assert!(c.try_update_row(&old, &new).unwrap().is_ok());
+        let old = at(&mut c, *a).await;
+        let mut new = row(&c, *a, 60, *v);
+        new.write_u32(2, 69).unwrap();
+        assert!(c.try_update_row(&old, &new).is_none());
+        c.update_row(&old, &new).await.unwrap();
+        // The next change doesn't touch the index again.
+        let old = at(&mut c, *a).await;
+        *v += 1;
+        let mut new = row(&c, *a, 60, *v);
+        new.write_u32(2, 69).unwrap();
+        assert!(c.try_update_row(&old, &new).unwrap().is_ok());
+    }
+    at(&mut c, 4020).await;
+    assert!(c.try_delete_row().is_none());
+    c.delete_row().await.unwrap();
+    drop(c);
+    trx.commit().await.unwrap();
+
+    let trx = begin(&e).await;
+    let c = e.open_table("db/beside", Some(&trx)).await.unwrap();
+    let mut by_w = c.open_index_using_name("by_w").await.unwrap();
+    by_w.set_cluster_access();
+    let (mut found, mut n) = (Vec::new(), 0);
+    let mut r = by_w.first().await;
+    while r.is_ok() {
+        n += 1;
+        let mut t = by_w.clust_read_tuple_create();
+        by_w.read_row(&mut t).await.unwrap();
+        let (a, w) = (t.read_u32(0), t.read_u32(2).unwrap().unwrap());
+        let a = a.unwrap().unwrap();
+        if w == 69 {
+            found.push((a, t.col_get_value(1).unwrap().unwrap()[0]));
+        } else {
+            assert_eq!(w, a % 70);
+        }
+        r = by_w.next().await;
+    }
+    assert_eq!((found, n), (moved.to_vec(), 799));
+    drop((by_w, c));
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// Who else has the row when a change comes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Other {
@@ -591,12 +652,14 @@ async fn cached_undo_pages(e: &Engine) -> Vec<Vec<u8>> {
 }
 
 /// Both ways write the same pages, with rows that move, several undo pages and
-/// rollbacks in between.
+/// rollbacks in between, also if the table has an index that the updates don't
+/// touch.
 #[rstest]
 #[tokio::test]
 async fn both_ways_write_the_same(
     #[values(PageFormat::Plain, PageFormat::Truncated)] format: PageFormat,
     #[values(true, false)] long: bool,
+    #[values(Kind::Plain, Kind::Beside)] kind: Kind,
 ) {
     const CHANGES: usize = 3_000;
     let mut results = Vec::new();
@@ -604,7 +667,7 @@ async fn both_ways_write_the_same(
         let dir = tempfile::tempdir().unwrap();
         let s = Setup { format, ..Setup::new(ReadAhead::Off) };
         let (e, _) = s.start(dir.path()).await;
-        fill(&e, "db/t", Kind::Plain).await;
+        fill(&e, "db/t", kind).await;
         // Purge would remove rows at different times.
         let view = begin(&e).await;
         let mut v = e.open_table("db/t", Some(&view)).await.unwrap();
