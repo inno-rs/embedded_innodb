@@ -645,7 +645,12 @@ impl BtrPcur {
             } else {
                 self.try_find_low(io, index, &mut low)?
             };
-            if let Some(prev) = prev {
+            if let Some(mut prev) = prev {
+                let p = io.held(prev.page)?;
+                if page_is_salvaged(p) {
+                    // Its last records can have greater keys.
+                    prev.rec = page_get_supremum_rec(p);
+                }
                 self.came_to(io, prev);
                 return Ok(());
             }
