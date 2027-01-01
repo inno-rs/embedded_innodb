@@ -514,7 +514,7 @@ pub(super) fn release_and_forget_late(sys: &LockSys, trx_id: TrxId) {
     let Some(e) = st.trxs.get_mut(&trx_id) else { return };
     // This one has no memory.
     let t = std::mem::replace(&mut e.trx, Arc::new(TrxById(trx_id.0)));
-    st.release(trx_id);
+    st.release(trx_id, &mut Gone::new());
     drop(st);
     if let Some(noted) = t.table_locks() {
         noted.clear();
