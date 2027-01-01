@@ -898,11 +898,21 @@ async fn a_transaction_that_cannot_be_rolled_back() {
     damage(dir.path(), inner_undo_page, garbage);
     let db = start(dir.path(), 2).await.unwrap();
     db.recovered().await.unwrap_err();
+    // The rollback has undone what stands behind the damaged pages, and that
+    // is in the log.
+    let (left, _) = db.scan("PRIMARY", TrxLevel::ReadUncommitted).await;
+    let first = (0..N).find(|id| left[id] == value(*id, 0)).unwrap();
+    assert!(first > N / 2, "{first}");
+    let mut wanted = rows(1);
+    wanted.extend(rows(0).split_off(&first));
+    assert!(left == wanted);
+    let log = &db.engine.srv().unwrap().log;
+    log.write_to(log.get_lsn(), true).await.unwrap();
     db.crash().await;
     let db = start(dir.path(), 3).await.unwrap();
     db.recovered().await.unwrap();
     let (found, e) = db.scan("PRIMARY", TrxLevel::ReadUncommitted).await;
-    assert_eq!((found, e), (rows(1), DbErr::EndOfIndex));
+    assert_eq!((found, e), (wanted, DbErr::EndOfIndex));
     db.shutdown().await.unwrap();
 }
 

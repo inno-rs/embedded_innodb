@@ -2739,6 +2739,7 @@ async fn a_transaction_that_only_reads_needs_no_runtime() {
     };
     fn at_once<T>(f: impl Future<Output = Result<T>>) -> T {
         assert!(tokio::runtime::Handle::try_current().is_err());
+        let _no_pauses = crate::tests::test0event::no_pauses();
         let mut cx = Context::from_waker(Waker::noop());
         match pin!(f).poll(&mut cx) {
             Poll::Ready(r) => r.unwrap(),

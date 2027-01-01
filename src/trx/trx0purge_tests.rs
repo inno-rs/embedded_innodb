@@ -755,6 +755,7 @@ mod tests {
             }
         }
         const N: u8 = 6;
+        let _no_pauses = crate::tests::test0event::no_pauses();
         let mut wanted = None;
         // The first time nothing stops.
         for at in (0..=2 * usize::from(N)).rev() {
@@ -792,11 +793,12 @@ mod tests {
     async fn purge_stops_at_each_page(#[values(false, true)] dropped: bool) {
         use crate::tests::{
             test0cancel::{Cut, drop_at},
-            test0event::Recorder,
+            test0event::{Recorder, no_pauses},
             test0missing::{nth, nth_was_missing},
             test0pool::{BIG_SPACE_POOL, PoolFixture},
         };
 
+        let _no_pauses = no_pauses();
         let mut wanted = None;
         // The first time nothing is missing.
         for n in std::iter::once(usize::MAX - 1).chain(0..1000) {
@@ -880,6 +882,7 @@ mod tests {
     async fn the_purge_task_keeps_its_distance(
         #[values("quiet", "all", "lag")] end: &str,
     ) {
+        let _no_pauses = crate::tests::test0event::no_pauses();
         let sys = sys_with_rsegs().await;
         let purge = TrxPurge::new(&sys);
         let row = FakePurge::default();
