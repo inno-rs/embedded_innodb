@@ -765,6 +765,46 @@ async fn a_panic_after_the_undo_record_of_a_change_stops_the_engine(
     db.shutdown().await.unwrap();
 }
 
+/// An undo record fails while it is written into its page. Nobody takes that
+/// for a change that hasn't begun: the engine stops, and the next start finds
+/// nothing of it.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn half_an_undo_record_stops_the_engine(
+    #[values(None, Some(BOTH[0]), Some(BOTH[1]))] change: Option<Change>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = api0force_tests::start(dir.path(), 0).await.unwrap();
+    let e = &db.engine;
+    fill(e, "db/t", Kind::Plain).await;
+    let before = rows(e, "db/t").await;
+    let trx = begin(e).await;
+    let mut c = open(e, &trx, "db/t").await;
+    // The transaction has both undo logs.
+    c.insert_row(&row(&c, 3991, 60, 0)).await.unwrap();
+    let old = at(&mut c, 3990).await;
+    Change::Set(1).on(&mut c, &old).await.unwrap();
+    let old = at(&mut c, 4000).await;
+    let done = {
+        let _planted = Planted::new(Plant::UndoPutFails);
+        match change {
+            Some(change) => change.try_on(&mut c, &old),
+            None => c.try_insert_row(&row(&c, 4001, 60, 0)).map(|r| r.is_ok()),
+        }
+    };
+    assert_eq!(done, Some(false));
+    assert!(e.srv().unwrap().stack.env.has_stopped());
+    assert!(Change::Set(2).on(&mut c, &old).await.is_err());
+    drop(c);
+    drop(trx);
+    db.crash().await;
+
+    let db = api0force_tests::start(dir.path(), 0).await.unwrap();
+    db.recovered().await.unwrap();
+    assert_eq!(rows(&db.engine, "db/t").await, before);
+    db.shutdown().await.unwrap();
+}
+
 /// In the ordinary way, a crash can leave an undo record whose change isn't in
 /// the row. Without waiting, only an error between the two can. Recovery rolls
 /// it back.

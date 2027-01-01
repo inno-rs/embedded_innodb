@@ -561,6 +561,18 @@ pub(crate) fn encode_eight_bytes(
     mach_push_dulint_compressed(out, value);
 }
 
+/// The same for an [`UndoInsert`](MlogBody::UndoInsert).
+pub(crate) fn encode_undo_insert(
+    out: &mut Vec<u8>,
+    page: PageId,
+    data: &[u8],
+) {
+    let ty = MlogType::MLogUndoInsert as u8;
+    push_initial(out, ty, page.space_id, page.page_no);
+    push_u16(out, data.len() as u16);
+    out.extend_from_slice(data);
+}
+
 /// Appends the same bytes as [`MlogRecord::encode`] of the insert `rec` into
 /// `index`, without a copy of the data and of the index description.
 pub(crate) fn encode_rec_insert(

@@ -40,6 +40,7 @@
 
 use std::{
     collections::HashMap,
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -75,7 +76,7 @@ use crate::{
         log0recv::{
             InsertRec, MlogBody, MlogRecord, encode_eight_bytes,
             encode_list_end_copy, encode_number, encode_rec_insert,
-            recv_parse_log_rec,
+            encode_undo_insert, recv_parse_log_rec,
         },
         log0room::{LOG_ROOM_PER_TASK, LogRoom},
     },
@@ -2083,6 +2084,14 @@ impl<'m> MtrPage<'m> {
         self.st.modified = true;
         let id = self.id;
         self.log.push_with(|out| encode_number(out, ty, id, off, v));
+    }
+
+    /// Logs the undo record that is on the page already, without its first and
+    /// its last two bytes, which are `body`.
+    pub(crate) fn log_undo_rec(&mut self, body: Range<usize>) {
+        self.st.modified = true;
+        let (id, body) = (self.id, &self.bytes[body]);
+        self.log.push_with(|out| encode_undo_insert(out, id, body));
     }
 
     fn record(&mut self, ty: MlogType, body: MlogBody) {

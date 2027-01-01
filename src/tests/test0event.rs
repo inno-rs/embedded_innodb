@@ -71,6 +71,10 @@ pub(crate) struct TrxCommitted {
     pub(crate) flush_mode: u64,
 }
 
+/// An undo record went straight into its page.
+#[derive(Debug, Clone)]
+pub(crate) struct UndoPut;
+
 /// The log counts as durable up to here. This is the engine's own word;
 /// [`LogSynced`] is the disk's.
 #[derive(Debug, Clone)]

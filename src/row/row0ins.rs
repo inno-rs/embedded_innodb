@@ -856,16 +856,15 @@ pub(crate) fn row_try_insert<V: Deref<Target = [u8]>>(
     if !Arc::ptr_eq(&now, table) || now.dict.dropped {
         return None;
     }
+    let savept = trx.savept_take();
     let undo = {
         let key: Vec<_> = entry_ref_undo_fields(entry, n_unique).collect();
-        trx.undo_reserve_insert(&mut mtr, id, &key).ok()?
+        trx.undo_insert(&mut mtr, id, &key)?
     };
 
     // From here on there is no `None` any more.
-    let savept = trx.savept_take();
     let change = || {
-        let roll_ptr = trx.undo_write(&mut mtr, undo);
-        let roll_ptr = roll_ptr.inspect_err(|e| mtr.stop_if_changed(e))?;
+        let roll_ptr = undo.inspect_err(|e| mtr.stop_if_changed(e))?;
         #[cfg(any(test, feature = "test-hooks"))]
         if is_planted(Plant::ChangeFailsAfterUndo) {
             return Err(DbErr::Corruption);

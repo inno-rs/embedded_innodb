@@ -75,8 +75,9 @@ by purge or a rollback. Each of them has latched the page that gets the lock, al
 request that already waits is in the queue, so the short way sees it. There is no lock to inherit either, and the new record is
 locked implicitly by the id of its transaction.
 
-**Undo (7).** The size of the record is computed before it is written. Today, a record that doesn't
-fit is noticed while it is written, and the end of the page has to be erased.
+**Undo (7).** An upper bound for the size of the record is computed first. If the page has that much room, the record goes
+straight into it (`Trx::undo_put`). Otherwise the record is built outside of the page, and the page gets it if it fits
+(`Trx::undo_reserve` and `Trx::undo_write`). In 1.0.6, a record that doesn't fit is noticed while it is written.
 
 ## The second half: change
 

@@ -73,10 +73,7 @@ use crate::{
         row0vers::held_user_rec,
     },
     trx::{
-        trx0rec::{
-            ModifyOp, NoExtern, UPD_NODE_NO_ORD_CHANGE,
-            UPD_NODE_NO_SIZE_CHANGE,
-        },
+        trx0rec::{ModifyOp, UPD_NODE_NO_ORD_CHANGE, UPD_NODE_NO_SIZE_CHANGE},
         trx0trx::Trx,
         trx0types::TrxSavept,
     },
@@ -851,15 +848,12 @@ pub(crate) fn row_try_change(
             (ModifyOp::Update(&fields), UPD_NODE_NO_ORD_CHANGE)
         }
     };
-    let ext = &mut NoExtern;
-    let undo = trx.undo_reserve_modify(&mut mtr, id, &old, op, cmpl_info, ext);
-    let undo = undo.ok()?;
+    let savept = trx.savept_take();
+    let undo = trx.undo_modify(&mut mtr, id, &old, op, cmpl_info)?;
 
     // From here on there is no `None` any more.
-    let savept = trx.savept_take();
     let change = || {
-        let roll_ptr = trx.undo_write(&mut mtr, undo);
-        let roll_ptr = roll_ptr.inspect_err(|e| mtr.stop_if_changed(e))?;
+        let roll_ptr = undo.inspect_err(|e| mtr.stop_if_changed(e))?;
         let roll_ptr = roll_ptr.to_u64();
         #[cfg(any(test, feature = "test-hooks"))]
         if is_planted(Plant::ChangeFailsAfterUndo) {

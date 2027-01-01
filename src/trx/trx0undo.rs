@@ -36,6 +36,8 @@ use zerocopy::{
     big_endian::{U16, U32, U64},
 };
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     fil::fil0types::{FILL_NULL, FilHeader},
     fsp::{
@@ -58,7 +60,7 @@ use crate::{
     page::page0types::{PageLog, PageWrite, Sub, be, set},
     trx::{
         trx0rec::{
-            NewUndoRec, RollPtr, trx_undo_erase_page_end,
+            ModifyReported, NewUndoRec, RollPtr, trx_undo_erase_page_end,
             trx_undo_page_add_rec, trx_undo_rec_get_undo_no,
         },
         trx0rseg::{RsegHeader, RsegPages, TRX_RSEG_N_SLOTS, TrxRseg},
@@ -888,6 +890,31 @@ pub fn undo_page_mut<IO: FspIo + ?Sized>(
     page_no: PageNo,
 ) -> Result<UndoPage<MtrPage<'_>>, Stop> {
     Ok(UndoPage::new_checked(io.try_page_mut(space, page_no)?)?)
+}
+
+impl UndoPage<MtrPage<'_>> {
+    /// Lets `write` put a record after the last one, for which there is room,
+    /// and logs it as [`trx_undo_add_rec`] does. After an error there can be a
+    /// part of the record, so the page counts as changed then, too.
+    pub(super) fn put_rec(
+        &mut self,
+        write: impl FnOnce(&mut [u8]) -> Result<Option<ModifyReported>, DbErr>,
+    ) -> Result<ModifyReported, DbErr> {
+        #[cfg(test)]
+        let free = self.page_free();
+        let rec = self.page.compound_with(|frame| {
+            #[cfg(test)]
+            if is_planted(Plant::UndoPutFails) {
+                frame[free..free + 9].fill(0xAB);
+                return Ok((Err(DbErr::Corruption), None));
+            }
+            Ok((write(frame), None))
+        })?;
+        let rec = rec?.ok_or(DbErr::Corruption)?;
+        let end = self.page_free();
+        self.page.log_undo_rec(rec.offset + 2..end - 2);
+        Ok(rec)
+    }
 }
 
 /// The file address of the segment page list base on header page

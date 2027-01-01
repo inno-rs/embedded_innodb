@@ -263,6 +263,8 @@ pub enum Plant {
     GapOneByteTooSmall,
     /// It panics there.
     ChangePanicsAfterUndo,
+    /// An undo record fails after its first bytes are on the page.
+    UndoPutFails,
     /// Its log has the row without the undo record.
     UndoNotLogged,
     /// The flush of a page doesn't wait for the log.
@@ -470,6 +472,8 @@ pub enum Plant {
     LongValuesForgotten,
     /// The undo record of an update or a delete mark is written twice.
     UndoWrittenTwice,
+    /// Not a mistake: no undo record goes straight into its page.
+    UndoPlanned,
     /// The place for an undo record on a new page doesn't have that page.
     UndoPageNotLatched,
 }
