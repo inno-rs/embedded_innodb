@@ -382,8 +382,8 @@ pub(crate) mod tests {
             info_bits: if r.deleted { 0x20 } else { 0 },
             trx_id: r.trx_id,
             roll_ptr: r.roll_ptr,
-            ord_part: vec![true, false, false, false],
-            ord_fields: vec![0],
+            ord_part: &[true, false, false, false],
+            ord_fields: &[0],
         };
         let upd = [3usize];
         let (op, cmpl) = match new_val {

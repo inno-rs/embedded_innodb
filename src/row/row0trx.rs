@@ -316,11 +316,10 @@ impl<IO: BtrIo + ?Sized> BtrTrx<IO> for RowTrx<'_> {
 /// What the undo record of an update or a delete mark needs of the clustered
 /// index record.
 pub(crate) fn modify_rec<'a>(
-    table: &RowTable,
+    table: &'a RowTable,
     index: &IndexDef,
     rec: &'a WholeRec<'_>,
 ) -> Result<ModifyRec<'a>, DbErr> {
-    let clust = table.clust();
     let (b, rec, offsets) = (rec.b, rec.rec, &*rec.offsets);
     let n = offsets.n_fields();
     let fields = (0..n)
@@ -337,28 +336,14 @@ pub(crate) fn modify_rec<'a>(
     let field_u64 = |i: usize| {
         rec_get_nth_field(b, rec, offsets, i).map_or(0, mach_read_be)
     };
-    let restore = clust.restore_pos();
-    let ord_part = (0..n)
-        .map(|i| {
-            Some(i) != restore && table.dict.cols[clust.col_no(i)].ord_part
-        })
-        .collect();
-    let ord_fields = table
-        .dict
-        .cols
-        .iter()
-        .filter(|c| c.ord_part)
-        .filter_map(|c| clust.col_pos(c.ind))
-        .chain(restore)
-        .collect();
     Ok(ModifyRec {
         fields,
         n_unique: index.n_unique(),
         info_bits: rec_get_info_bits(b, rec, index.comp),
         trx_id: field_u64(trx_id_pos),
         roll_ptr: field_u64(trx_id_pos + 1),
-        ord_part,
-        ord_fields,
+        ord_part: &table.ord_part,
+        ord_fields: &table.ord_fields,
     })
 }
 

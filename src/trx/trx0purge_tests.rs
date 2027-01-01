@@ -117,8 +117,8 @@ mod tests {
             info_bits: 0,
             trx_id: 1,
             roll_ptr: RollPtr::new(true, 0, 6, 0x56).to_u64(),
-            ord_part: vec![true, false, false, true],
-            ord_fields: vec![0, 3],
+            ord_part: &[true, false, false, true],
+            ord_fields: &[0, 3],
         };
         let upd = [3usize];
         let (op, cmpl) = match kind {

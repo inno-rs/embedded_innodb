@@ -256,11 +256,11 @@ pub struct ModifyRec<'a> {
     pub roll_ptr: u64,
     /// Per index field: the column is an ordering column of some index
     /// (`dict_index_get_nth_col(index, pos)->ord_part`).
-    pub ord_part: Vec<bool>,
+    pub ord_part: &'a [bool],
     /// The index positions of the table's ordering columns, in table
     /// column order (`dict_index_get_nth_col_pos(index, col_no)` for each
     /// column with `ord_part`).
-    pub ord_fields: Vec<usize>,
+    pub ord_fields: &'a [usize],
 }
 
 impl ModifyRec<'_> {
@@ -276,7 +276,7 @@ impl ModifyRec<'_> {
         for i in 0..self.n_unique {
             n += len(i)?;
         }
-        for &i in updated.iter().chain(&self.ord_fields) {
+        for &i in updated.iter().chain(self.ord_fields) {
             n += len(i)?;
         }
         Some(n)
@@ -587,7 +587,7 @@ pub fn trx_undo_page_report_modify(
         }
         let old_ptr = w.ptr;
         w.ptr += 2;
-        for &pos in &rec.ord_fields {
+        for &pos in rec.ord_fields {
             let f = rec.fields.get(pos).ok_or(DbErr::Corruption)?;
             if w.left() < 5 + 15 {
                 return Ok(None);

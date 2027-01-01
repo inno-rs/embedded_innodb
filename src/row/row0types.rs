@@ -359,17 +359,36 @@ pub struct RowTable {
     pub dict: Arc<DictTable>,
     /// The indexes in dictionary order; index 0 is the clustered index.
     pub indexes: Vec<RowIndex>,
+    /// Per field of the clustered index: whether it is a column by which an
+    /// index is ordered (`ModifyRec::ord_part`).
+    pub(crate) ord_part: Vec<bool>,
+    /// The fields of the clustered index with these columns
+    /// (`ModifyRec::ord_fields`).
+    pub(crate) ord_fields: Vec<usize>,
 }
 
 impl RowTable {
     /// Builds the descriptors of all indexes of `table`.
     pub fn new(table: Arc<DictTable>) -> Self {
-        let indexes = table
+        let indexes: Vec<_> = table
             .indexes
             .iter()
             .map(|i| RowIndex::new(&table, i.clone()))
             .collect();
-        RowTable { dict: table, indexes }
+        let (mut ord_part, mut ord_fields) = (Vec::new(), Vec::new());
+        if let Some(clust) = indexes.first() {
+            let restore = clust.restore_pos();
+            let is_ordering = |i| table.cols[clust.col_no(i)].ord_part;
+            ord_part = (0..clust.def.fields.len())
+                .map(|i| Some(i) != restore && is_ordering(i))
+                .collect();
+            let ordering = table.cols.iter().filter(|c| c.ord_part);
+            ord_fields = ordering
+                .filter_map(|c| clust.col_pos(c.ind))
+                .chain(restore)
+                .collect();
+        }
+        RowTable { dict: table, indexes, ord_part, ord_fields }
     }
 
     /// `dict_table_get_first_index`.

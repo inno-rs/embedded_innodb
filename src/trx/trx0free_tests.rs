@@ -204,8 +204,8 @@ async fn update(trx: &Trx, del_mark: bool, size: usize) {
         info_bits: 0,
         trx_id: 7,
         roll_ptr: RollPtr::new(true, 0, 6, 0x56).to_u64(),
-        ord_part: vec![true, false, false, true],
-        ord_fields: vec![0, 3],
+        ord_part: &[true, false, false, true],
+        ord_fields: &[0, 3],
     };
     let (op, cmpl) = match del_mark {
         true => (ModifyOp::DelMark, 0),

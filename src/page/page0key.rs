@@ -193,6 +193,28 @@ pub fn page_rec_whole<'a>(
     Ok(WholeRec { b: buf, rec: origin, offsets: Cow::Owned(whole) })
 }
 
+/// [`page_rec_whole`], but always a copy in `buf`, because the page is going to
+/// change. `buf` is empty.
+pub(crate) fn page_rec_whole_copy<'a>(
+    p: &[u8],
+    rec: usize,
+    offsets: &'a RecOffsets,
+    buf: &'a mut Vec<u8>,
+) -> Result<WholeRec<'a>, DbErr> {
+    let (origin, whole);
+    if offsets.left_out() == 0 {
+        origin = offsets.extra_size();
+        let start = rec.checked_sub(origin).ok_or(DbErr::Corruption)?;
+        let bytes = p.get(start..rec + offsets.data_size());
+        buf.extend_from_slice(bytes.ok_or(DbErr::Corruption)?);
+        whole = Cow::Borrowed(offsets);
+    } else {
+        let (copy, at, of_copy) = page_rec_to_owned(p, rec, offsets.clone())?;
+        (*buf, origin, whole) = (copy, at, Cow::Owned(of_copy));
+    }
+    Ok(WholeRec { b: buf, rec: origin, offsets: whole })
+}
+
 /// A copy of the record `rec` of `p` with its whole key, its origin, and the
 /// offsets of the copy. `offsets` are those on the page.
 #[inline]
