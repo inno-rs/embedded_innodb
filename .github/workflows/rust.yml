@@ -53,8 +53,9 @@ jobs:
       run: cargo build
     # Tests run in parallel (the default) on purpose, to catch
     # memory-safety and shared-state bugs that only show up concurrently.
+    # One run shows the failures of all test programs, not only of the first.
     - name: Run tests
-      run: cargo test
+      run: cargo test --no-fail-fast
 
   # Model-checks the buffer-pool page latch (state word + async parking
   # lot) with loom: no lost wakeup, no double X, cancellation handoff
