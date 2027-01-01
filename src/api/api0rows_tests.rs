@@ -579,11 +579,11 @@ async fn searches_count_no_reference_to_the_table() {
         for _ in 0..100 {
             c.next().await.unwrap();
         }
-        // Last, because the first move after a search by key may wait.
         for a in [7, 250, 100].into_iter().filter(|_| !by_b) {
             let mut key = c.clust_search_tuple_create();
             key.write_u32(0, a).unwrap();
             c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+            c.next().await.unwrap();
         }
         let trace = events.trace();
         let n: Vec<_> =
@@ -842,6 +842,41 @@ async fn a_scan_reads_on_without_waiting(
     assert_eq!(found, want);
     assert!(!if up { c.try_next() } else { c.try_prev() });
     assert!(waited.is_empty(), "{waited:?}");
+}
+
+/// A locking cursor that has found a row by its key and changed it moves on
+/// without waiting, also after a change of another row and after a rollback.
+#[tokio::test]
+async fn a_scan_changes_its_rows_without_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 100).await;
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    for (from, up) in [(10, true), (50, false)] {
+        let mut key = c.clust_search_tuple_create();
+        key.write_u32(0, from).unwrap();
+        c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+        for i in 1..20 {
+            let mut old = c.clust_read_tuple_create();
+            c.read_row(&mut old).await.unwrap();
+            let mut new = old.clone();
+            new.write_u32(1, 7000 + i).unwrap();
+            c.update_row(&old, &new).await.unwrap();
+            if i == 5 {
+                insert(&e, &trx, "db/t", (from + 500, 500, 0)).await.unwrap();
+            }
+            if i == 10 {
+                trx.savepoint_take(b"s").await.unwrap();
+                insert(&e, &trx, "db/t", (600, 600, 0)).await.unwrap();
+                trx.savepoint_rollback(Some(b"s")).await.unwrap();
+            }
+            assert!(if up { c.try_next() } else { c.try_prev() }, "{i}");
+            let at = if up { from + i } else { from - i };
+            assert_eq!(current(&mut c).await, (at, at));
+        }
+    }
 }
 
 /// A scan that has locked its rows goes on without locks. It hasn't locked the

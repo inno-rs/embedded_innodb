@@ -33,6 +33,7 @@ what it holds, and the search starts again in the ordinary, asynchronous way.
   For the 15th move, when no more rows wait, it calls `row_try_search`, which goes on from the row of the cursor
   and reads the next ones ahead. If that finds no row, it puts back the row and the position, and the ordinary way
   takes over.
+  A cursor that locks its rows never reads ahead. So it moves on this way also after a change of its own.
 
 The async functions of the Rust API try these first, and go the ordinary way if they return `None`. The C
 calls use the same async functions: they poll one once outside of the runtime (`poll_at_once`), which is enough
@@ -49,6 +50,7 @@ isn't where it was then, so the short way returns this error itself. The ordinar
 none, and that looks like the end of a scan.
 
 Only the new search key stays in the cursor. That does no harm, because `moveto_waiting` sets it again.
+A move has no key and empties it, as `move_waiting` does.
 A caller of `try_moveto` that stops after `None` has to know it.
 
 ## The algorithm exists once
