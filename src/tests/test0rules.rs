@@ -476,6 +476,14 @@ pub enum Plant {
     UndoPlanned,
     /// The place for an undo record on a new page doesn't have that page.
     UndoPageNotLatched,
+    /// A split doesn't hand on the locks on the gap between the two pages.
+    SplitOpensGap,
+    /// A merge into the left page loses the locks at the end of that page.
+    MergeLeftOpensGap,
+    /// A merge into the right page loses the locks at the end of the left one.
+    MergeRightOpensGap,
+    /// A page is discarded with its locks.
+    DiscardOpensGap,
 }
 
 thread_local! {
