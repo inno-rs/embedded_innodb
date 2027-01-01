@@ -2,19 +2,6 @@
 // slots for open read views (src/read/read0read.rs, src/trx/trx0trx.rs).
 "use strict";
 
-/** Lets a figure have a second layout for narrow screens. */
-function fits(f, wide, slim, redraw) {
-  f.fig.classList.add("fits");
-  let narrow = false;
-  new ResizeObserver(() => {
-    const is = f.fig.clientWidth < 600;
-    if (is === narrow) return;
-    narrow = is;
-    f.stage.svg.setAttribute("viewBox", `0 0 ${(is ? slim : wide).join(" ")}`);
-    redraw(is);
-  }).observe(f.fig);
-}
-
 // -------------------------------------------------------------- 1. threads
 
 machine("threads", {

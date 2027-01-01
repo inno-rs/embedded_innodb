@@ -121,7 +121,7 @@
 <li><strong>Count the sleeps.</strong> The speed only told us that something was wrong with 32 threads. The count told us where.</li>
 </ul>
 
-<p>All this care about the log is for one moment, the start after a crash. If you don't need your data then, you can turn it all off: <a href="no-log.html">Without a redo log</a>.</p>
+<p>So much for how to wait. What do the threads wait for when they change data, and do they have to? <a href="where-threads-meet.html">Where threads meet</a> is about that.</p>
 
 <p class="more">The type is <code>SpinMutex</code> in <a href="https://github.com/inno-rs/inno-rs/blob/main/src/ut/ut0sync.rs"><code>src/ut/ut0sync.rs</code></a>. How the whole engine does with many threads today is in <a href="bench-now.html">Where does the engine stand now?</a>, and <a href="https://github.com/inno-rs/inno-rs/issues/1026">issue #1026</a> has the next steps.</p>
 </main>
