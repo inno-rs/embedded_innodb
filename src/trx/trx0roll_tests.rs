@@ -111,8 +111,8 @@ mod tests {
             info_bits: 0,
             trx_id: 7,
             roll_ptr: RollPtr::new(true, 0, 6, 0x56).to_u64(),
-            ord_part: vec![true, false, false, false],
-            ord_fields: vec![0],
+            ord_part: &[true, false, false, false],
+            ord_fields: &[0],
         };
         let upd = [3usize];
         let op =

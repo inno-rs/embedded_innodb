@@ -183,17 +183,15 @@ mod tests {
     }
 
     fn modify_rec<'a>(fields: Vec<UndoField<'a>>) -> ModifyRec<'a> {
-        let n = fields.len();
-        let mut ord_part = vec![false; n];
-        ord_part[0] = true;
+        let ord_part = &[true, false, false, false, false, false];
         ModifyRec {
+            ord_part: &ord_part[..fields.len()],
             fields,
             n_unique: 1,
             info_bits: 0,
             trx_id: 0x102,
             roll_ptr: RollPtr::new(true, 0, 6, 0x110).to_u64(),
-            ord_part,
-            ord_fields: vec![0],
+            ord_fields: &[0],
         }
     }
 
@@ -316,8 +314,8 @@ mod tests {
             UndoField::new(&SYS_ROLL),
             UndoField::ext(&local),
         ]);
-        rec_.ord_part[3] = true;
-        rec_.ord_fields = vec![0, 3];
+        rec_.ord_part = &[true, false, false, true];
+        rec_.ord_fields = &[0, 3];
         let r = trx_undo_page_report_modify(
             &mut p,
             0x102,
@@ -350,8 +348,8 @@ mod tests {
         // Not an ordering column: only the local part, length marked with
         // UNIV_EXTERN_STORAGE_FIELD.
         let mut p = page(TrxUndoType::Update, 132);
-        rec_.ord_part[3] = false;
-        rec_.ord_fields = vec![0];
+        rec_.ord_part = &[true, false, false, false];
+        rec_.ord_fields = &[0];
         trx_undo_page_report_modify(
             &mut p,
             0x102,
@@ -387,7 +385,7 @@ mod tests {
             ]);
             rec_.info_bits = REC_INFO_DELETED_FLAG;
             rec_.trx_id = rec_trx;
-            rec_.ord_part[3] = true;
+            rec_.ord_part = &[true, false, false, true];
             trx_undo_page_report_modify(
                 &mut p,
                 0x102,
@@ -523,8 +521,8 @@ mod tests {
                 info_bits,
                 trx_id,
                 roll_ptr: roll,
-                ord_part: vec![true, false, false, false, true, false],
-                ord_fields: vec![0, 4],
+                ord_part: &[true, false, false, false, true, false],
+                ord_fields: &[0, 4],
                 fields,
             };
             let upd = [3usize, 5];

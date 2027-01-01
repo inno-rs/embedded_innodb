@@ -412,8 +412,8 @@ mod tests {
             info_bits: 0,
             trx_id: 1,
             roll_ptr: 0,
-            ord_part: vec![true, false, false],
-            ord_fields: vec![0],
+            ord_part: &[true, false, false],
+            ord_fields: &[0],
         };
         let rec = NewUndoRec::modify(
             5,

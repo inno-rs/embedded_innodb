@@ -11,7 +11,7 @@
 //! inserts the new version. Secondary index entries whose ordering
 //! fields change are delete-marked and the new entries inserted.
 
-use std::{borrow::Cow, sync::Arc};
+use std::sync::Arc;
 
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::tests::test0rules::{Plant, is_planted};
@@ -49,7 +49,7 @@ use crate::{
         mtr0mtr::{Mtr, MtrLogSink},
         mtr0stop::Stop,
     },
-    page::page0key::{WholeRec, page_rec_get_offsets, page_rec_to_owned},
+    page::page0key::{page_rec_get_offsets, page_rec_whole_copy},
     page::page0page::{page_is_comp, page_rec_get_heap_no},
     rem::rem0rec::rec_get_deleted_flag,
     row::{
@@ -830,9 +830,8 @@ pub(crate) fn row_try_change(
         return None;
     }
     // A copy, because the undo record is written while the page is changed.
-    let (buf, origin, offsets) = page_rec_to_owned(p, rec, offsets).ok()?;
-    let offsets = Cow::Owned(offsets);
-    let whole = WholeRec { b: &buf, rec: origin, offsets };
+    let mut buf = Vec::new();
+    let whole = page_rec_whole_copy(p, rec, &offsets, &mut buf).ok()?;
     let old = modify_rec(table, def, &whole).ok()?;
     if !has_id_and_lock() {
         return None;
@@ -872,13 +871,13 @@ pub(crate) fn row_try_change(
         #[cfg(test)]
         assert!(!is_planted(Plant::ChangePanicsAfterUndo));
         let (flags, me) = (BTR_NO_LOCKING_FLAG, Some(trx_id));
-        let mut page = mtr.page_mut(leaf);
+        let (page, at) = (&mut mtr.page_mut(leaf), (rec, &offsets));
         match &update {
-            None => del_mark_clust_on(
-                &mut page, rec, def, true, flags, me, roll_ptr,
-            ),
+            None => {
+                del_mark_clust_on(page, at, def, true, flags, me, roll_ptr)
+            }
             Some(u) => {
-                update_in_place_on(&mut page, rec, def, u, flags, me, roll_ptr)
+                update_in_place_on(page, at, def, u, flags, me, roll_ptr)
             }
         }
     };

@@ -23,18 +23,52 @@ mod tests {
             btr0pcur::BtrPcur,
             btr0types::*,
         },
-        data::data0types::{DATA_ROLL_PTR, DATA_ROW_ID, DATA_TRX_ID, DTuple},
+        data::data0types::{
+            DATA_ROLL_PTR, DATA_ROW_ID, DATA_TRX_ID, DATA_VARCHAR, DTuple,
+        },
+        dict::dict0mem::{
+            DICT_CLUSTERED, DICT_TF_COMPACT, DICT_UNIQUE, DictTable,
+        },
         innodb::innodb0types::UNIV_SQL_NULL,
         page::page0cur::PAGE_CUR_LE,
         rem::rem0rec::BTR_EXTERN_FIELD_REF_SIZE,
         row::{
             row0ext::{ExternRead, RowExt},
             row0row::*,
-            row0test::{Env, key1, t1_row},
+            row0test::{Env, IndexSpec, SPACE, key1, t1_row},
             row0types::{RecCopy, RowIndex, dfield_bytes},
         },
         srv::KeyFormat,
     };
+
+    /// Which fields of the clustered index an undo record needs, for purge: the
+    /// columns of all indexes, and the restore field of a key that is stored
+    /// normalised.
+    #[rstest]
+    #[tokio::test]
+    async fn ordering_fields_of_a_table(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let mut t = DictTable::new("db/t", SPACE, 3, DICT_TF_COMPACT);
+        t.id = 21;
+        for name in ["a", "b", "c"] {
+            t.add_col(name, DATA_VARCHAR as u32, 0, 20);
+        }
+        let mut env = Env::new(format).await;
+        let indexes: [IndexSpec<'_>; 2] = [
+            ("PRIMARY", DICT_CLUSTERED | DICT_UNIQUE, &[("b", 0)]),
+            ("c", 0, &[("c", 5)]),
+        ];
+        let t = env.create_table(t, &indexes).await;
+        // b, DB_TRX_ID, DB_ROLL_PTR, a, c
+        let mut part = vec![true, false, false, false, true];
+        let mut fields = vec![0, 4];
+        if format == KeyFormat::Normalized {
+            part.push(false);
+            fields.push(5);
+        }
+        assert_eq!((&t.ord_part, &t.ord_fields), (&part, &fields));
+    }
 
     fn bytes(t: &DTuple) -> Vec<Option<Vec<u8>>> {
         t.fields[..t.n_fields]

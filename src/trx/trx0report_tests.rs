@@ -179,8 +179,8 @@ async fn a_record_that_goes_straight_into_its_page_is_the_same() {
                 info_bits: 0,
                 trx_id: 7,
                 roll_ptr: RollPtr::new(true, 0, 6, 0x56).to_u64(),
-                ord_part: vec![true, false, false, true, false],
-                ord_fields: vec![0, 3],
+                ord_part: &[true, false, false, true, false],
+                ord_fields: &[0, 3],
                 fields,
             };
             let _room = db.sys.io().room().await.unwrap();

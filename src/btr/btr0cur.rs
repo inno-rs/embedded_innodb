@@ -1793,10 +1793,10 @@ fn raise_max_trx_id<IO: BtrIo + ?Sized>(
 }
 
 /// The change of the page by [`btr_cur_del_mark_set_clust_rec`], after its
-/// undo record.
+/// undo record. The record is given with its offsets on the page.
 pub(crate) fn del_mark_clust_on(
     mp: &mut MtrPage<'_>,
-    rec: usize,
+    (rec, offsets): (usize, &RecOffsets),
     index: &IndexDef,
     val: bool,
     flags: usize,
@@ -1809,9 +1809,8 @@ pub(crate) fn del_mark_clust_on(
         if flags & BTR_KEEP_SYS_FLAG == 0
             && let Some(trx_id) = trx_id
         {
-            let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
             row_upd_rec_sys_fields(
-                p, z, rec, index, &offsets, trx_id, roll_ptr,
+                p, z, rec, index, offsets, trx_id, roll_ptr,
             )?;
         } else {
             // No system fields were written: recovery must not write any.
@@ -1856,7 +1855,9 @@ pub fn btr_cur_del_mark_set_clust_rec<IO: BtrIo + ?Sized>(
     let trx_id = thr.as_deref().map(|t| t.trx_id());
     let mut mp = frame_mut(io, cursor.page)?;
     let rec = cursor.rec;
-    del_mark_clust_on(&mut mp, rec, index, val, flags, trx_id, roll_ptr)?;
+    let offsets = page_rec_get_offsets(mp.bytes(), rec, index, usize::MAX)?;
+    let at = (rec, &offsets);
+    del_mark_clust_on(&mut mp, at, index, val, flags, trx_id, roll_ptr)?;
     Ok(())
 }
 
@@ -2266,18 +2267,17 @@ fn upd_undo_write<IO: BtrIo + ?Sized>(
 }
 
 /// The change of the page by [`btr_cur_update_in_place`], after its undo
-/// record.
+/// record. The record is given with its offsets on the page.
 pub(crate) fn update_in_place_on(
     mp: &mut MtrPage<'_>,
-    rec: usize,
+    (rec, offsets): (usize, &RecOffsets),
     index: &IndexDef,
     update: &Upd,
     flags: usize,
     trx_id: Option<TrxId>,
     roll_ptr: RollPtr,
 ) -> Result<(), DbErr> {
-    let (offsets, was_delete_marked) = mp.redo_zip(|p, z, r| {
-        let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
+    let was_delete_marked = mp.redo_zip(|p, z, r| {
         let mut log_flags = flags as u8;
         let sys = if flags & BTR_KEEP_SYS_FLAG == 0
             && index.is_clust()
@@ -2286,7 +2286,7 @@ pub(crate) fn update_in_place_on(
             // The frame only: row_upd_rec_in_place writes the whole
             // record to the compressed page.
             row_upd_rec_sys_fields(
-                p, None, rec, index, &offsets, trx_id, roll_ptr,
+                p, None, rec, index, offsets, trx_id, roll_ptr,
             )?;
             upd_sys_vals(index, trx_id, roll_ptr)
         } else {
@@ -2301,7 +2301,7 @@ pub(crate) fn update_in_place_on(
             }
         };
         let was_delete_marked = rec_get_deleted_flag(p, rec, index.comp);
-        row_upd_rec_in_place(p, z, rec, index, &offsets, update)?;
+        row_upd_rec_in_place(p, z, rec, index, offsets, update)?;
         // btr_cur_update_in_place_log.
         r.log(
             if index.comp {
@@ -2317,12 +2317,12 @@ pub(crate) fn update_in_place_on(
                 update: upd_log_vector(update),
             },
         );
-        Ok::<_, DbErr>((offsets, was_delete_marked))
+        Ok::<_, DbErr>(was_delete_marked)
     })?;
     if was_delete_marked && !rec_get_deleted_flag(mp.bytes(), rec, index.comp)
     {
         // The record owns its externally stored fields again.
-        btr_cur_unmark_extern_fields(mp, index, rec, &offsets)?;
+        btr_cur_unmark_extern_fields(mp, index, rec, offsets)?;
     }
     Ok(())
 }
@@ -2365,10 +2365,8 @@ fn update_in_place<IO: BtrIo + ?Sized>(
     place: UndoPlace,
 ) -> Result<UpdateResult, Stop> {
     debug_assert!(!index.is_ibuf());
-    let rec_size = {
-        let p = frame(io, cursor.page)?;
-        page_rec_get_offsets(p, cursor.rec, index, usize::MAX)?.size()
-    };
+    let p = frame(io, cursor.page)?;
+    let offsets = page_rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
     rec_modify_check_and_lock(io, flags, cursor, index, thr)?;
     if place == UndoPlace::Find {
         let upd = Some(update);
@@ -2381,16 +2379,21 @@ fn update_in_place<IO: BtrIo + ?Sized>(
     }
     // Nothing stops any more. Check that enough space is available on the
     // compressed page.
-    if !btr_cur_update_alloc_zip(io, cursor.page, index, rec_size, false)? {
+    if !btr_cur_update_alloc_zip(
+        io,
+        cursor.page,
+        index,
+        offsets.size(),
+        false,
+    )? {
         return Ok(UpdateResult::ZipOverflow);
     }
     raise_max_trx_id(io, flags, cursor, index, thr)?;
     let roll_ptr = upd_undo_write(io, flags, index, thr)?;
     let trx_id = thr.as_deref().map(|t| t.trx_id());
     let mut mp = frame_mut(io, cursor.page)?;
-    update_in_place_on(
-        &mut mp, cursor.rec, index, update, flags, trx_id, roll_ptr,
-    )?;
+    let at = (cursor.rec, &offsets);
+    update_in_place_on(&mut mp, at, index, update, flags, trx_id, roll_ptr)?;
     if free_bits {
         ibuf_set_free_bits_held(io, cursor.page)?;
     }
