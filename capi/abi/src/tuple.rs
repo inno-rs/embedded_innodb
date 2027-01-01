@@ -49,6 +49,30 @@ fn tuple_value<R: Copy>(
     r
 }
 
+/// The value of column `i`, in a few instructions: this can neither fail nor
+/// panic. `None`: no tuple or no such column. Then the caller goes the ordinary
+/// way, which says what is wrong.
+///
+/// # Safety
+///
+/// `ib_tpl` is NULL or a live tuple handle.
+#[inline]
+unsafe fn value<'a>(
+    ib_tpl: ib_tpl_t,
+    i: ib_ulint_t,
+) -> Option<Option<&'a [u8]>> {
+    // SAFETY: as documented.
+    unsafe { ib_tpl.as_ref() }?.tpl.try_col_get_value(col(i))
+}
+
+/// The ordinary way after [`value`] or the like has failed. In a function of its
+/// own, so that the short way needn't save the registers that only this uses.
+#[cold]
+#[inline(never)]
+fn ordinary<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
 /// `ib_col_set_value`: `len == IB_SQL_NULL` sets SQL NULL. Integers are
 /// in host byte order and must be exactly the column length.
 #[unsafe(no_mangle)]
@@ -96,8 +120,14 @@ pub unsafe extern "C" fn ib_col_get_len(
     ib_tpl: ib_tpl_t,
     i: ib_ulint_t,
 ) -> ib_ulint_t {
-    tuple_value("ib_col_get_len", ib_tpl, IB_SQL_NULL, |t| {
-        Ok(t.col_get_len(col(i))?.map_or(IB_SQL_NULL, |n| n as ib_ulint_t))
+    // SAFETY: handle argument.
+    if let Some(v) = unsafe { value(ib_tpl, i) } {
+        return v.map_or(IB_SQL_NULL, |v| v.len() as ib_ulint_t);
+    }
+    ordinary(|| {
+        tuple_value("ib_col_get_len", ib_tpl, IB_SQL_NULL, |t| {
+            Ok(t.col_get_len(col(i))?.map_or(IB_SQL_NULL, |n| n as ib_ulint_t))
+        })
     })
 }
 
@@ -139,9 +169,15 @@ pub unsafe extern "C" fn ib_col_get_value(
     ib_tpl: ib_tpl_t,
     i: ib_ulint_t,
 ) -> *const c_void {
-    tuple_value("ib_col_get_value", ib_tpl, std::ptr::null(), |t| {
-        Ok(t.col_get_value(col(i))?
-            .map_or(std::ptr::null(), |v| v.as_ptr().cast::<c_void>()))
+    // SAFETY: handle argument.
+    if let Some(v) = unsafe { value(ib_tpl, i) } {
+        return v.map_or(std::ptr::null(), |v| v.as_ptr().cast());
+    }
+    ordinary(|| {
+        tuple_value("ib_col_get_value", ib_tpl, std::ptr::null(), |t| {
+            Ok(t.col_get_value(col(i))?
+                .map_or(std::ptr::null(), |v| v.as_ptr().cast::<c_void>()))
+        })
     })
 }
 
@@ -163,7 +199,7 @@ pub unsafe extern "C" fn ib_col_get_meta(
 }
 
 macro_rules! read_fns {
-    ($($cname:ident, $rust:ident, $t:ty;)+) => {$(
+    ($($cname:ident, $rust:ident, $try:ident, $t:ty;)+) => {$(
         #[doc = concat!("`", stringify!($cname), "`: SQL NULL leaves `*ival` unchanged. ",
             "`DB_DATA_MISMATCH` if the column type does not match.")]
         #[unsafe(no_mangle)]
@@ -172,29 +208,40 @@ macro_rules! read_fns {
             i: ib_ulint_t,
             ival: *mut $t,
         ) -> ib_err_t {
-            with_tuple(stringify!($cname), ib_tpl, |t| {
+            // As in [`value`].
+            // SAFETY: a handle and an out-pointer argument.
+            if let Some(t) = unsafe { ib_tpl.as_ref() }
+                && let Some(to) = unsafe { ival.as_mut() }
+                && let Some(v) = t.tpl.$try(col(i))
+            {
+                if let Some(v) = v {
+                    *to = v;
+                }
+                return DbErr::Success.as_i32();
+            }
+            ordinary(|| with_tuple(stringify!($cname), ib_tpl, |t| {
                 // SAFETY: out-pointer argument.
                 let ival = unsafe { out(ival, "ival") }?;
                 if let Some(v) = t.$rust(col(i))? {
                     *ival = v;
                 }
                 Ok(())
-            })
+            }))
         }
     )+};
 }
 
 read_fns! {
-    ib_tuple_read_i8, read_i8, i8;
-    ib_tuple_read_u8, read_u8, u8;
-    ib_tuple_read_i16, read_i16, i16;
-    ib_tuple_read_u16, read_u16, u16;
-    ib_tuple_read_i32, read_i32, i32;
-    ib_tuple_read_u32, read_u32, u32;
-    ib_tuple_read_i64, read_i64, i64;
-    ib_tuple_read_u64, read_u64, u64;
-    ib_tuple_read_float, read_float, f32;
-    ib_tuple_read_double, read_double, f64;
+    ib_tuple_read_i8, read_i8, try_read_i8, i8;
+    ib_tuple_read_u8, read_u8, try_read_u8, u8;
+    ib_tuple_read_i16, read_i16, try_read_i16, i16;
+    ib_tuple_read_u16, read_u16, try_read_u16, u16;
+    ib_tuple_read_i32, read_i32, try_read_i32, i32;
+    ib_tuple_read_u32, read_u32, try_read_u32, u32;
+    ib_tuple_read_i64, read_i64, try_read_i64, i64;
+    ib_tuple_read_u64, read_u64, try_read_u64, u64;
+    ib_tuple_read_float, read_float, try_read_float, f32;
+    ib_tuple_read_double, read_double, try_read_double, f64;
 }
 
 macro_rules! write_fns {
