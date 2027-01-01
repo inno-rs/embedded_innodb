@@ -86,8 +86,9 @@ use crate::{
 
 /// A change of a row that has failed after its undo record was written. The
 /// transaction can't go on before [`Cursor::undo_failed`].
+#[doc(hidden)]
 #[must_use = "the statement has to be rolled back"]
-pub(crate) struct FailedChange<'t> {
+pub struct FailedChange<'t> {
     e: crate::innodb::innodb0types::DbErr,
     savept: TrxSavept,
     _turn: AsyncMutexGuard<'t, ()>,
@@ -642,7 +643,8 @@ impl<'t> Cursor<'t> {
     /// [`Self::insert_row`], if that takes no waiting and no read. `None`: go
     /// on with [`Self::insert_row_waiting`]. After an error, go on with
     /// [`Self::undo_failed`].
-    pub(crate) fn try_insert_row(
+    #[doc(hidden)]
+    pub fn try_insert_row(
         &mut self,
         row: &Tuple,
     ) -> Option<std::result::Result<(), FailedChange<'t>>> {
@@ -696,7 +698,8 @@ impl<'t> Cursor<'t> {
     /// The end of a change after [`Self::try_insert_row`],
     /// [`Self::try_update_row`] or [`Self::try_delete_row`] has failed: rolls
     /// the statement back and returns the error.
-    pub(crate) async fn undo_failed(
+    #[doc(hidden)]
+    pub async fn undo_failed(
         &mut self,
         failed: FailedChange<'t>,
     ) -> Result<()> {
@@ -712,10 +715,8 @@ impl<'t> Cursor<'t> {
 
     /// [`Self::insert_row`] after [`Self::try_insert_row`] has returned
     /// `None`.
-    pub(crate) async fn insert_row_waiting(
-        &mut self,
-        row: &Tuple,
-    ) -> Result<()> {
+    #[doc(hidden)]
+    pub async fn insert_row_waiting(&mut self, row: &Tuple) -> Result<()> {
         enter_runtime().await;
         let trx = self.require_writable()?;
         let _turn = trx.statement().await?;

@@ -180,7 +180,23 @@ pub unsafe extern "C" fn ib_cursor_insert_row(
     with_cursor("ib_cursor_insert_row", ib_crsr, |c, rt| {
         // SAFETY: handle argument.
         let t = unsafe { tuple(ib_tpl, "ib_tpl") }?;
-        block_on_if_it_waits(rt, pin!(c.insert_row(&t.tpl)))?
+        now_or_wait(
+            rt,
+            (c, &t.tpl, None),
+            |(c, row, failed)| match c.try_insert_row(row)? {
+                Ok(()) => Some(Ok(())),
+                Err(f) => {
+                    *failed = Some(f);
+                    None
+                }
+            },
+            |(c, row, failed)| async move {
+                match failed {
+                    Some(f) => c.undo_failed(f).await,
+                    None => c.insert_row_waiting(row).await,
+                }
+            },
+        )
     })
 }
 
