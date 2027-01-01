@@ -6,6 +6,7 @@
 //! `INNODB_SCAN_SEEDS=n` runs the seeds below `n` with each instead.
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -1613,6 +1614,8 @@ async fn a_row_comes_at_the_end(#[values(true, false)] up: bool) {
 async fn a_row_changes_while_a_read_waits_for_its_old_version() {
     let dir = tempfile::tempdir().unwrap();
     let (e, io) = ahead::Setup::new(ReadAhead::Off).start(dir.path()).await;
+    // It looks for work once a second, and would read the undo page again.
+    e.srv().unwrap().stop_purge_task().await;
     ahead::create(&e, "db/t").await;
     ahead::insert(&e, "db/t", 0..60).await;
     let reader = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
@@ -1636,16 +1639,22 @@ async fn a_row_changes_while_a_read_waits_for_its_old_version() {
     // The writer has its pages again, also that of row 0.
     insert(2).await;
     io.hold(Some("read ibdata1"));
+    let has_read = Cell::new(false);
+    let read = async {
+        let found = ahead::find(&mut c, 0, SrchMode::Ge).await;
+        has_read.set(true);
+        found
+    };
     let changes = async {
         while io.n_held() == 0 {
+            assert!(!has_read.get(), "the undo page was in the pool");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         let inserted = timeout(Duration::from_secs(10), insert(0)).await;
         io.hold(None);
         inserted.expect("the reader has the page of the row latched");
     };
-    let (found, ()) =
-        tokio::join!(ahead::find(&mut c, 0, SrchMode::Ge), changes);
+    let (found, ()) = tokio::join!(read, changes);
     assert_eq!(found.unwrap(), 0);
     assert_eq!(ahead::number(&mut c).await, 0);
     drop((c, insert));
