@@ -50,6 +50,11 @@
 //! * [`VICTIM`]: of two transactions in a deadlock, the one with fewer changes
 //!   and locks goes. That lock in the list counts, too.
 //!
+//! One more can't come up with three transactions. If the chain of those who wait
+//! for each other gets too long to follow, both engines roll back the one that
+//! asked. Ours doesn't if nobody can wait for that one, because all its locks are
+//! on tables and nobody waits for a table: then there is no deadlock to look for.
+//!
 //! Three differences don't end a schedule: that lock in the list, as long as
 //! nothing is undone; the granted lock of an insert that has waited for a gap,
 //! which keeps nobody out; and a lock on a gap beside one that covers it.

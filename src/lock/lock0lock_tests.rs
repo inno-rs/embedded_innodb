@@ -1169,7 +1169,21 @@ fn too_deep_search_rolls_back_requester() {
         }
     }
     // The chain T_k -> ... -> T_0 hits depth > 200 at k = 202.
-    assert_eq!(failed_at, Some(LOCK_MAX_DEPTH_IN_DEADLOCK_CHECK + 2));
+    let failed_at = failed_at.unwrap();
+    assert_eq!(failed_at, LOCK_MAX_DEPTH_IN_DEADLOCK_CHECK + 2);
+    valid(&sys);
+    // Nobody can wait for one that has no lock on a row. So it closes no
+    // circle, and waits behind the same chain.
+    sys.release(trxs[failed_at].id());
+    let t = trx(1000);
+    ix(&sys, &t);
+    waits.push(waiting(sys.rec_lock(false, X, pg, failed_at + 1, IDX, &t)));
+    // But not if somebody waits for a lock on a table, which could be its own.
+    let (holds, waiter) = (trx(1001), trx(1002));
+    ix(&sys, &holds);
+    waits.push(waiting(sys.lock_table(0, &waiter, TABLE, LockMode::X)));
+    let r = sys.rec_lock(false, X, pg, failed_at + 1, IDX, &holds);
+    assert_eq!(r.err(), Some(DbErr::Deadlock));
     valid(&sys);
 }
 
