@@ -153,20 +153,44 @@ So a search that finds its page by the hint writes only to the latch.
 
 ### What it brings
 
-YCSB C (only reads) on 200 000 rows that fit into a pool of 1 GB, on a Threadripper 3970X
-with the files in memory. Both versions are 1747e205, one of them with the hints. They ran seven times each in random order,
-and the values are medians of the operations per second. The last column has the median of the differences within a round, with the lowest and the highest:
+YCSB with 200 000 rows, about 260 MB of data, on a Threadripper 3970X with the files in memory. Both versions are
+79941f0f, one of them with the hints. They ran eight times each in random order, and the values are medians of the
+operations per second. The last column has the median of the differences within a round, with the lowest and the highest:
 
-|Threads|Keys|Shards only|With hints|Difference|
-|---:|---|---:|---:|---:|
-| 8 | uniform | 979 458 | 1 105 773 | +12.9 % (+11.4 to +15.1) |
-| 8 | zipfian | 1 031 540 | 1 216 245 | +17.9 % (+15.3 to +20.6) |
-| 1 | uniform | 151 978 | 154 978 | +1.8 % (+1.5 to +4.0) |
+|Workload|Keys|Threads|Pool|Shards only|With hints|Difference|
+|---|---|---:|---:|---:|---:|---:|
+| C (reads) | uniform | 32 | 1 GB | 2 406 914 | 3 054 544 | +26.9 % (+25.6 to +28.2) |
+| C | zipfian | 32 | 1 GB | 2 217 039 | 2 882 061 | +29.4 % (+25.9 to +36.3) |
+| C | uniform | 8 | 1 GB | 1 007 150 | 1 145 872 | +13.8 % (+12.4 to +16.1) |
+| A (half updates) | zipfian | 8 | 1 GB | 334 899 | 346 459 | +4.3 % (+0.7 to +8.7) |
+| A | zipfian | 32 | 1 GB | 152 928 | 156 806 | +2.3 % (+0.6 to +4.6) |
+| C | uniform | 8 | 128 MB | 295 556 | 300 184 | +2.2 % (-1.9 to +4.6) |
+| A | zipfian | 8 | 128 MB | 236 962 | 238 362 | +0.8 % (-2.9 to +5.3) |
+| C | uniform | 32 | 128 MB | 191 374 | 159 814 | -18.5 % (-28.0 to -11.9) |
 
-With one thread, a read needs 19 469 instead of 19 819 instructions, and 122 instead of 134 of them lock a cache line. The gain with eight threads is larger because
-these lines no longer move between the cores.
+The place of the code in the program alone can change a time by up to [about 5 %](../performance/log.md#2026-12-31--how-exact-a-comparison-of-two-programs-is-901), so only the large differences count: reads with
+all data in memory gain 14 to 29 %, and the last row loses. In an earlier run, one thread gained 1.8 %. With one thread, a read
+needs 19 171 instead of 19 408 instructions.
 
-More than 8 threads, workloads that write, and pools that are smaller than the data haven't been measured yet.
+### Why one case got slower
+
+With 32 threads and a pool that holds only half of the data, the threads weren't held up by their searches but by the lock of the
+LRU list. Every page that comes or goes needs this lock, and so does a page that has to move to the head. A thread that found it taken soon went to
+sleep, for about 60 µs. In the version without hints, 75 to 80 % of the time asleep was for this lock, and with them 91 to 93 %.
+The threads found their pages faster, so more of them stood before the lock at the same time. It wasn't a matter of which pages leave: both versions read
+0.43 pages for each operation.
+
+So the list got the kind of lock that the log and the transactions already have: a thread tries for 20 µs before it sleeps. These
+are medians of four runs in reads per second, with 32 threads and a pool of 128 MB:
+
+|Shards only|With hints|With hints and the new lock|
+|---:|---:|---:|
+| 178 800 | 154 100 | 307 800 |
+
+An average read then takes 0.10 ms instead of 0.20 ms. The slowest 1 % take longer, 2.2 to 2.4 ms instead of 1.0 to 1.1 ms, because the
+few threads that still go to sleep wait longer for their turn. With 8 threads, and with all data in memory, nothing changed.
+
+The array pool uses the same list, so it has the new lock, too. The [clock](../concepts/buffer-pool.md#eviction-policies) has no list and needs no lock.
 
 ## `VmPool` as implemented
 
