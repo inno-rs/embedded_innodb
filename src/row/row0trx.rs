@@ -44,6 +44,7 @@ use crate::{
         trx0sys::TrxSys,
         trx0trx::Trx,
     },
+    ut::ut0probe::probe,
 };
 
 /// A lock-system handle on a transaction known only by its id: the
@@ -223,6 +224,12 @@ impl<IO: BtrIo + ?Sized> BtrTrx<IO> for RowTrx<'_> {
             }
         };
         self.undo = Some(self.trx.undo_reserve(io, index.table_id, rec)?);
+        probe!(
+            locked,
+            UndoPlaceFound {
+                in_tree: io.index_latch(index.root_page_id()) == Some(true)
+            }
+        );
         Ok(())
     }
 
