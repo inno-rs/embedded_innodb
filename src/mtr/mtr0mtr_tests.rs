@@ -1093,12 +1093,13 @@ async fn half_a_change_waits_for_a_frame(
 /// not describe the change.
 #[tokio::test]
 async fn redo_self_check_catches_unlogged_writes() {
-    use crate::mtr::mtr0mtr::{PageState, verify_redo_group};
+    use crate::mtr::mtr0mtr::{Before, PageState, verify_redo_group};
     let id = pid(3);
     let mut frame = vec![0u8; UNIV_PAGE_SIZE];
     let mut st = PageState::default();
     let mut log = crate::mtr::mtr0mtr::MtrLog::new();
-    st.before = Some(frame.clone().into());
+    let before = Before { frame: frame.clone().into(), zip: None };
+    st.before = Some(Box::new(before));
     {
         let mut p = crate::mtr::mtr0mtr::MtrPage::new(
             &mut frame, &mut log, &mut st, id,
@@ -1123,7 +1124,7 @@ async fn redo_self_check_catches_unlogged_writes() {
 fn redo_self_check_covers_compressed_pages() {
     use crate::{
         fil::fil0types::{FIL_PAGE_TYPE, FilPageType},
-        mtr::mtr0mtr::{PageState, verify_redo_group},
+        mtr::mtr0mtr::{Before, PageState, verify_redo_group},
         page::{
             page0cur::page_cur_insert_rec_zip,
             page0page::{PAGE_NEW_INFIMUM, page_create_zip},
@@ -1139,11 +1140,12 @@ fn redo_self_check_covers_compressed_pages() {
     frame[FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2]
         .copy_from_slice(&(FilPageType::Index as u16).to_be_bytes());
     let mut zip = PageZipDes::new(4096);
+    let before =
+        Before { frame: frame.clone().into(), zip: Some(zip.clone()) };
     let st = PageState {
         modified: true,
         zip_size: 4096,
-        before: Some(frame.clone().into()),
-        before_zip: Some(zip.clone()),
+        before: Some(Box::new(before)),
         ..Default::default()
     };
     let mut recs = Vec::new();

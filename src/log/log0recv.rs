@@ -34,7 +34,7 @@ use crate::{
     mach::mach0data::{
         mach_dulint_parse_compressed, mach_parse_compressed,
         mach_push_compressed, mach_push_dulint_compressed, mach_read_from_2,
-        mach_read_from_4,
+        mach_read_from_4, mach_write_compressed,
     },
     mtr::mtr0types::{MLOG_SINGLE_REC_FLAG, MlogType},
     page::page0page::{
@@ -529,9 +529,21 @@ fn push_u16(out: &mut Vec<u8>, v: u16) {
 /// `mlog_write_initial_log_record_fast` (include/mtr0log.ic).
 #[inline]
 fn push_initial(out: &mut Vec<u8>, ty: u8, space: u32, page_no: u32) {
-    out.push(ty);
-    mach_push_compressed(out, space);
-    mach_push_compressed(out, page_no);
+    let mut b = [0; 16];
+    b[0] = ty;
+    let mut n = 1;
+    n += mach_write_compressed(&mut b[n..], space);
+    n += mach_write_compressed(&mut b[n..], page_no);
+    push_numbers(out, &b, n);
+}
+
+/// Appends the first `n` bytes of `b`. Several numbers are put together in `b`
+/// first, because `out` checks its room for each piece. The copy has a fixed
+/// length, so it needs no call.
+#[inline]
+fn push_numbers<const N: usize>(out: &mut Vec<u8>, b: &[u8; N], n: usize) {
+    out.extend_from_slice(b);
+    out.truncate(out.len() - N + n);
 }
 
 /// Appends the same bytes as [`MlogRecord::encode`] of an
@@ -660,17 +672,21 @@ pub(crate) fn encode_insert<D: AsRef<[u8]>>(
     out: &mut Vec<u8>,
     rec: &InsertRec<D>,
 ) {
+    let (mut b, mut n) = ([0; 24], 0);
     if let Some(off) = rec.cursor_offset {
-        push_u16(out, off);
+        b[..2].copy_from_slice(&off.to_be_bytes());
+        n = 2;
     }
     let data = rec.data.as_ref();
     let end_seg_len = ((data.len() as u32) << 1) | rec.info.is_some() as u32;
-    mach_push_compressed(out, end_seg_len);
+    n += mach_write_compressed(&mut b[n..], end_seg_len);
     if let Some(info) = &rec.info {
-        out.push(info.info_and_status_bits);
-        mach_push_compressed(out, info.origin_offset);
-        mach_push_compressed(out, info.mismatch_index);
+        b[n] = info.info_and_status_bits;
+        n += 1;
+        n += mach_write_compressed(&mut b[n..], info.origin_offset);
+        n += mach_write_compressed(&mut b[n..], info.mismatch_index);
     }
+    push_numbers(out, &b, n);
     out.extend_from_slice(data);
 }
 

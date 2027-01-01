@@ -592,11 +592,9 @@ pub struct PageState {
     /// The page was written through [`MtrPage::raw_mut`]: the redo
     /// self-check cannot vouch for it.
     pub raw: bool,
-    /// The page before the first write of this mtr (redo self-check).
-    pub before: Option<Box<[u8]>>,
-    /// The compressed image before the first write of this mtr, for a
-    /// page of a compressed tablespace (redo self-check).
-    pub before_zip: Option<PageZipDes>,
+    /// The page before the first write of this mtr (redo self-check). In a
+    /// box, because every latched page has a state, and most have no copy.
+    pub(crate) before: Option<Box<Before>>,
     /// The compressed page size of the page's space (0: uncompressed);
     /// the self-check applies file-page records the way 1.0.6 applies
     /// them to a page with a `page_zip`.
@@ -605,13 +603,19 @@ pub struct PageState {
     pub clock_raised: bool,
 }
 
+/// A page before the first write of an mtr.
+#[derive(Debug)]
+pub(crate) struct Before {
+    pub(crate) frame: Box<[u8]>,
+    /// The compressed image, for a page of a compressed tablespace.
+    pub(crate) zip: Option<PageZipDes>,
+}
+
 impl PageState {
     /// Copy `frame` as the before-image if the self-check is on and none
     /// was taken yet.
     pub fn snapshot(&mut self, frame: &[u8]) {
-        if self.before.is_none() && redo_verify() {
-            self.before = Some(frame.into());
-        }
+        self.snapshot_zip(frame, None);
     }
 
     /// [`PageState::snapshot`] of the frame and, for a page of a
@@ -620,8 +624,8 @@ impl PageState {
     pub fn snapshot_zip(&mut self, frame: &[u8], zip: Option<&PageZipDes>) {
         if self.before.is_none() && redo_verify() {
             std::hint::cold_path();
-            self.before = Some(frame.into());
-            self.before_zip = zip.cloned();
+            let (frame, zip) = (frame.into(), zip.cloned());
+            self.before = Some(Box::new(Before { frame, zip }));
         }
     }
 }
@@ -744,10 +748,10 @@ pub fn verify_redo_group<'a>(
         }
         let Some(before) = &st.before else { continue };
         assert!(
-            st.clock_raised || !records_moved(before, frame),
+            st.clock_raised || !records_moved(&before.frame, frame),
             "records of page {id} have moved, but its modify clock is the same"
         );
-        let mut img = before.to_vec();
+        let mut img = before.frame.to_vec();
         // `MLOG_(COMP_)PAGE_CREATE` is invalid on a compressed page (1.0.6
         // creates those with `page_create_zip`), but `btr_create`
         // (fsp0sys) still creates the root of a compressed index as an
@@ -761,8 +765,8 @@ pub fn verify_redo_group<'a>(
                     MlogType::MLogPageCreate | MlogType::MLogCompPageCreate
                 )
         });
-        let mut zimg = st
-            .before_zip
+        let mut zimg = before
+            .zip
             .clone()
             .filter(|_| zip.is_some() && !creates_plain_page);
         let page_recs = recs.iter().filter(|r| {
@@ -1035,9 +1039,11 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     /// changed a page, half of a change is left, and the engine stops. Not if
     /// the page is of a dropped tablespace: whoever meets those expects it.
     pub(crate) fn accessed<T>(&self, r: Result<T, DbErr>) -> Result<T, DbErr> {
-        let Some(env) = self.env else { return r };
+        if self.env.is_none() {
+            return r;
+        }
         match r {
-            Ok(g) => env.check_not_stopped().map(|()| g),
+            Ok(g) => self.not_stopped().map(|()| g),
             Err(e) => {
                 if e != DbErr::TablespaceDeleted {
                     self.stop_if_changed(&e);
@@ -1045,6 +1051,27 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
                 Err(e)
             }
         }
+    }
+
+    fn not_stopped(&self) -> Result<(), DbErr> {
+        self.env.map_or(Ok(()), MtrEnv::check_not_stopped)
+    }
+
+    /// Keeps the page that a try has latched, or ends after it has failed.
+    #[inline]
+    fn keep_tried(
+        &mut self,
+        g: Result<PageGuard<'p>, Stop>,
+    ) -> Result<Slot, Stop> {
+        let stop = match g {
+            Ok(g) => match self.not_stopped() {
+                Ok(()) => return Ok(self.push(g)),
+                Err(e) => e.into(),
+            },
+            Err(stop) => stop,
+        };
+        self.give_room_back();
+        Err(stop)
     }
 
     /// See [`FilePages::has_half_change`](crate::fut::fut0fut::FilePages::has_half_change).
@@ -1194,13 +1221,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             }
             g => g,
         };
-        match g.and_then(|g| Ok(self.accessed(Ok(g))?)) {
-            Ok(g) => Ok(self.push(g)),
-            Err(stop) => {
-                self.give_room_back();
-                Err(stop)
-            }
-        }
+        self.keep_tried(g)
     }
 
     /// Somebody else has the latch of `id`. Mostly that is over within a
@@ -1271,13 +1292,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             }
             g => g,
         };
-        match g.and_then(|g| Ok(self.accessed(Ok(g))?)) {
-            Ok(g) => Ok(self.push(PageGuard::Read(g))),
-            Err(stop) => {
-                self.give_room_back();
-                Err(stop)
-            }
-        }
+        self.keep_tried(g.map(PageGuard::Read))
     }
 
     /// [`FilePages::try_latch`](crate::fut::fut0fut::FilePages::try_latch) of
@@ -1361,7 +1376,6 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         }
         st.modified = true;
         st.before = None;
-        st.before_zip = None;
         st.snapshot_zip(f, zip.as_deref());
         Ok(s)
     }
@@ -1898,8 +1912,9 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     fn release_all(&mut self) {
         self.cannot_grow = false;
         self.frames = FreeFrames::default();
-        while let Some(e) = self.memo.pop() {
-            drop(e);
+        // In their place: a `pop` would move each one first.
+        for i in (0..self.memo.len()).rev() {
+            self.memo.truncate(i);
         }
         self.give_room_back();
     }

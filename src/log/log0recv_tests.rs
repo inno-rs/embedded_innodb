@@ -7,11 +7,74 @@ mod tests {
         log::log0recv::{
             DATA_TRX_ID_LEN, IndexDesc, InsertInfo, InsertRec, MlogBody,
             MlogRecord, ParseError, SysVals, UpdField, UpdVector,
-            encode_eight_bytes, encode_mtr_group, encode_number,
-            recv_parse_log_rec, recv_parse_mtr_group,
+            encode_eight_bytes, encode_insert, encode_mtr_group,
+            encode_number, recv_parse_log_rec, recv_parse_mtr_group,
         },
+        mach::mach0data::mach_push_compressed,
         mtr::mtr0types::{MLOG_SINGLE_REC_FLAG, MlogType, MlogType::*},
     };
+
+    /// The numbers of a record are put together before they go into the log.
+    /// That gives the same bytes as writing one after the other, for each
+    /// length of each number.
+    #[test]
+    fn numbers_together_are_the_same_as_alone() {
+        // The shortest and the longest of each length.
+        let edges = [7, 14, 21, 28, 32].map(|bits| u32::MAX >> (32 - bits));
+        let edges = edges.iter().flat_map(|&e| [e, e.saturating_add(1)]);
+        let numbers: Vec<u32> = [0, 1].into_iter().chain(edges).collect();
+        // Something is there already, with and without room behind it.
+        for room in [0, 100] {
+            let start = || {
+                let mut out = Vec::with_capacity(3 + room);
+                out.extend([1, 2, 3]);
+                out
+            };
+            for &a in &numbers {
+                for &b in &numbers {
+                    let (mut alone, mut together) = (start(), start());
+                    alone.push(MLogInitFilePage as u8);
+                    mach_push_compressed(&mut alone, a);
+                    mach_push_compressed(&mut alone, b);
+                    MlogRecord::new(MLogInitFilePage, a, b, MlogBody::Empty)
+                        .encode(&mut together);
+                    assert_eq!(together, alone);
+
+                    for cursor_offset in [None, Some(0x1234)] {
+                        for n in [0, 5, 63, 64, 9_000] {
+                            let data = vec![7u8; n];
+                            let info = Some(InsertInfo {
+                                info_and_status_bits: 0x20,
+                                origin_offset: a,
+                                mismatch_index: b,
+                            });
+                            for info in [None, info] {
+                                let mut alone = start();
+                                if let Some(off) = cursor_offset {
+                                    alone.extend(u16::to_be_bytes(off));
+                                }
+                                let len = (n as u32) << 1;
+                                let len = len | info.is_some() as u32;
+                                mach_push_compressed(&mut alone, len);
+                                if let Some(i) = &info {
+                                    alone.push(i.info_and_status_bits);
+                                    mach_push_compressed(&mut alone, a);
+                                    mach_push_compressed(&mut alone, b);
+                                }
+                                alone.extend(&data);
+                                let mut together = start();
+                                let data = &data[..];
+                                let rec =
+                                    InsertRec { cursor_offset, info, data };
+                                encode_insert(&mut together, &rec);
+                                assert_eq!(together, alone);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// The short way of a number into the log gives the same bytes, for each
     /// length of the compressed numbers.
