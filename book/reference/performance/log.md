@@ -10,6 +10,20 @@ numbers can't be compared with these.
 
 ---
 
+## 2027-01-01 — A limit for the history that holds (#901)
+
+**What was measured:** updates with `max_purge_lag`, which did nothing while any read view was open
+([issue #901](https://github.com/inno-rs/inno-rs/issues/901)).
+**Commit:** 72d178a4 with the repair on top.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files in memory (`/dev/shm`), 12 processors for the program, nothing else running.
+**Method:** 8 or 32 threads update random rows of 1 KB for 8 seconds, each in its own transaction, in a table of 100 000 rows and a pool of 1 GB, with `flush_log_at_trx_commit=0`. Two runs of each.
+
+The table is in [Purge](../concepts/purge.md#the-purge-view-and-history-list). Without a limit, the history grew to between 301 900 and 414 095 logs. With the limits of 20 000 and 100 000, it was at most
+22 686 and 102 263 logs long. That took 24 to 29 % of the updates while the load lasted.
+
+Before the repair, a count showed why the limit did nothing: with 32 threads, a read view was open at the start of 98 to 100 % of the purge batches, and then no statement is delayed. With a limit of 20 000, the
+history had 200 502 logs after 6 seconds (one run, on a busy machine).
+
 ## 2027-01-01 — An insert and a copy, part by part (#901)
 
 **What was measured:** what one row costs in each part of this engine and of InnoDB 1.0.6, for inserts with rising and with random keys and for the copy of a table

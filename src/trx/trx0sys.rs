@@ -1144,17 +1144,19 @@ impl TrxSys {
 
     /// The part of `trx_purge` that determines `srv_dml_needed_delay`,
     /// run when a new purge view is opened. No delay unless
-    /// `srv_max_purge_lag > 0` and no read view is open (an old consistent
-    /// read would keep the purge view from advancing, so delaying DML
-    /// would not help); then, with `ratio = rseg_history_len /
-    /// srv_max_purge_lag` (a `float`, as in 1.0.6), `(ratio - 0.5) *
-    /// 10000` microseconds once `ratio > 1`, and `ULINT_MAX` if `ratio >
-    /// ULINT_MAX / 10000`.
-    pub(crate) fn compute_dml_needed_delay(&self) {
+    /// `srv_max_purge_lag > 0`. The `n_held` logs that the open read views
+    /// keep purge from removing don't count, because delaying DML would not
+    /// help. (1.0.6 never delays while any read view is open. With many
+    /// clients, one nearly always is.) With `ratio = (rseg_history_len -
+    /// n_held) / srv_max_purge_lag` (a `float`, as in 1.0.6), the delay is
+    /// `(ratio - 0.5) * 10000` microseconds once `ratio > 1`, and
+    /// `ULINT_MAX` if `ratio > ULINT_MAX / 10000`.
+    pub(crate) fn compute_dml_needed_delay(&self, n_held: u64) {
         let lag = self.max_purge_lag();
         let mut delay = 0u64;
-        if lag > 0 && !self.shared.views.any() {
-            let ratio = self.history_len() as f32 / lag as f32;
+        if lag > 0 {
+            let len = self.history_len().saturating_sub(n_held);
+            let ratio = len as f32 / lag as f32;
             if ratio > (u64::MAX / 10000) as f32 {
                 delay = u64::MAX;
             } else if ratio > 1.0 {

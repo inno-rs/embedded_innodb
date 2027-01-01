@@ -46,11 +46,40 @@ same record again, first after one second, and then after pauses that double up 
 minute. All history from that record on is kept meanwhile, and `max_purge_lag` delays
 nobody.
 
+`max_purge_lag` limits the history when purge can't keep up. The logs that open read views
+hold back don't count, because purge can't remove them however long the clients wait. So a
+view that stays open for a long time delays nobody, and the history grows until it is closed.
+A short view holds back almost nothing. The engine estimates the number: the transaction of
+each log has taken an id and a number from one counter, so it is half the distance from the
+oldest number that the views still need to the next one.
+
+This differs from 1.0.6, which never delays a statement if any read view is open when a purge
+batch begins. That is meant for an old view, but with many clients a short one is nearly always
+open, and then the setting does nothing.
+
 `max_purge_lag` has no upper limit for the delay, as in 1.0.6. If the history list has
-`r` times as many logs as the setting allows, each insert, update and delete waits
+`r` times as many of the logs that count as the setting allows, each insert, update and delete waits
 `(r - 0.5) * 10` milliseconds: 5 to 15 milliseconds at up to twice the limit, but almost
 three hours if a limit of 1 meets a million logs. So the limit shouldn't be small. The
 statement has no latch and no lock yet while it waits.
+
+**Measured** on 1 January 2027 on a quiet machine, with 12 processors for the program and threads
+that update random rows of 1 KB, each in its own transaction. Each number of updates is the
+median of two runs of 8 seconds, with both runs in brackets. The sustained rate counts the
+time until the history is empty as well:
+
+| Threads | Limit | Updates a second | Sustained rate | Longest history |
+|---:|---:|---:|---:|---:|
+| 8 | none | 90,583 (90,142 and 91,024) | 70,855 | 301,900 and 414,095 |
+| 8 | 20,000 | 64,362 (63,107 and 65,618) | 63,140 | 21,048 and 21,461 |
+| 8 | 100,000 | 68,463 (67,441 and 69,485) | 62,523 | 100,844 and 101,545 |
+| 32 | none | 85,404 (84,666 and 86,141) | 66,429 | 352,364 and 399,330 |
+| 32 | 20,000 | 61,055 (60,875 and 61,235) | 59,931 | 21,516 and 22,686 |
+| 32 | 100,000 | 64,613 (64,179 and 65,047) | 58,907 | 102,168 and 102,263 |
+
+So the limit holds, but it costs 24 to 29 % of the updates while the load lasts, and 10 to 12 %
+of the sustained rate. 1.0.6 had 145,604 logs in its history after 6 seconds with 32 threads and a
+limit of 20,000, and its delay was 0 each time that the test looked (one run, on a busy machine).
 
 ### When the history is cut
 

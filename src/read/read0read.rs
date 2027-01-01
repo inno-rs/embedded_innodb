@@ -285,11 +285,6 @@ impl OpenViews {
         }
         all
     }
-
-    /// Whether a view is open.
-    pub(crate) fn any(&self) -> bool {
-        self.slots.iter().any(|s| !s.lock().open.is_empty())
-    }
 }
 
 /// An open read view, registered in a slot of [`OpenViews`] until it is
@@ -422,13 +417,14 @@ impl TrxSys {
             shuttle_tests::let_others_run(100);
             open
         });
-        // How much DML must be delayed to reduce the purge lag.
-        self.compute_dml_needed_delay();
         let mut st = self.state();
         let open = self.shared.views.all();
         #[cfg(all(test, innodb_shuttle))]
         let open = early.unwrap_or(open);
         let v = Arc::new(ReadView::for_purge(&st, &open));
+        // How much DML must be delayed to reduce the purge lag. The
+        // transaction of a log has an id and a number from the same counter.
+        self.compute_dml_needed_delay((st.max_trx_id - v.low_limit_no) / 2);
         // What committed since the same view was opened is not seen.
         if st.purge_view.as_ref() != Some(&v) {
             st.advance_history_floor(&v);

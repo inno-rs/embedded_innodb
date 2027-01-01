@@ -1059,7 +1059,7 @@ mod tests {
     /// `srv_dml_needed_delay` as `trx_purge` computes it.
     #[tokio::test(start_paused = true)]
     async fn dml_delay_follows_the_purge_lag() {
-        let sys = sys().await;
+        let sys = sys_with_rsegs().await;
         let purge = TrxPurge::new(&sys);
         let mut row = FakePurge::default();
         for i in 0..6u8 {
@@ -1073,11 +1073,17 @@ mod tests {
         assert!(hist > 2);
         sys.set_max_purge_lag(2);
         assert_eq!(sys.max_purge_lag(), 2);
-        // An open read view: the purge view cannot advance, no delay.
+        // An open read view holds back only what comes after it.
         let reader =
             sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         reader.assign_read_view().unwrap();
         purge.run_batch(&mut row).await.unwrap();
+        assert!(sys.dml_needed_delay() > 0);
+        for i in 0..6u8 {
+            commit_mods(&sys, &[(&[b'l', i], Kind::Plain)]).await;
+        }
+        purge.run_batch(&mut row).await.unwrap();
+        assert!(sys.history_len() >= 6);
         assert_eq!(sys.dml_needed_delay(), 0);
         reader.commit().await.unwrap();
         // Measured at the start of the batch, before it truncates.
@@ -1098,6 +1104,72 @@ mod tests {
         assert_eq!(t.elapsed(), Duration::ZERO);
     }
 
+    /// Clients that always have a view open change more than purge, which needs
+    /// a millisecond for each row, can remove. `max_purge_lag` keeps the
+    /// history short all the same, unless one of the views is old.
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn short_views_do_not_switch_off_the_delay(
+        #[values(false, true)] is_one_old: bool,
+    ) {
+        #[derive(Clone, Default)]
+        struct Slow(FakePurge);
+        impl RowPurge for Slow {
+            async fn purge(
+                &mut self,
+                rec: &PurgeRec,
+                view: &ReadView,
+            ) -> Result<(), DbErr> {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                self.0.purge(rec, view).await
+            }
+        }
+        const LIMIT: u64 = 200;
+        const CLIENTS: u8 = 8;
+        let sys = sys().await;
+        sys.set_max_purge_lag(LIMIT);
+        let old = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        if is_one_old {
+            old.assign_read_view().unwrap();
+        }
+        let task = TrxPurge::new(&sys)
+            .spawn(Slow::default(), Duration::from_millis(10));
+        let end = tokio::time::Instant::now() + Duration::from_secs(5);
+        let clients = (0..CLIENTS).map(|i| {
+            let sys = sys.clone();
+            async move {
+                let (mut n, mut longest) = (0u32, 0);
+                while tokio::time::Instant::now() < end {
+                    let t = sys
+                        .trx_begin(IsolationLevel::RepeatableRead)
+                        .await
+                        .unwrap();
+                    t.assign_read_view().unwrap();
+                    sys.delay_dml_if_needed().await;
+                    let pause =
+                        Duration::from_micros(2000 + 100 * u64::from(i));
+                    tokio::time::sleep(pause).await;
+                    let key = [&[i][..], &n.to_be_bytes()].concat();
+                    modify(&t, &key, Kind::Del, 4).await;
+                    t.commit().await.unwrap();
+                    n += 1;
+                    longest = sys.history_len().max(longest);
+                }
+                longest
+            }
+        });
+        let clients: tokio::task::JoinSet<u64> = clients.collect();
+        let longest = clients.join_all().await.into_iter().max().unwrap();
+        match is_one_old {
+            true => assert!(longest > 20 * LIMIT, "{longest}"),
+            false => {
+                assert!((LIMIT..2 * LIMIT).contains(&longest), "{longest}")
+            }
+        }
+        old.commit().await.unwrap();
+        task.shutdown().await.unwrap();
+    }
+
     /// The formula's edges: `ratio > 1` strictly, `(ratio - .5) * 10000`
     /// with a `float` ratio, `ULINT_MAX` past `ULINT_MAX / 10000`.
     #[tokio::test]
@@ -1106,7 +1178,7 @@ mod tests {
         let delay = |lag: u64, hist: u64| {
             sys.set_max_purge_lag(lag);
             sys.shared.rseg_history_len.store(hist, Ordering::Relaxed);
-            sys.compute_dml_needed_delay();
+            sys.compute_dml_needed_delay(0);
             sys.dml_needed_delay()
         };
         assert_eq!(delay(0, 1 << 40), 0);
