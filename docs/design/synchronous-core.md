@@ -241,5 +241,9 @@ sorted.
   two threads that block for such a page stop everything. A blocking latch also has to spin before it sleeps: a thread
   that sleeps waits 30 to 660 µs for something held for 2 µs. One limit doesn't fit all latches, because a hot leaf is
   held for longer than a useful spin.
+  **Decided on 1 January 2027: this isn't built,** because the numbers promise little. A thread already tries for up to
+  20 µs before it sleeps for a page, 99.5 % of the searches of YCSB C succeed at the first try, and with popular keys and
+  16 or 32 threads 1.0.6 slept more often than this engine, although its latches block (303 and 1,504 times for 1,000
+  transactions of YCSB A, and 285 and 499 here). What the repeated steps cost was never counted.
 - **Speed.** Nothing of the whole change is measured. Things to look at: the second try after a stop, a split or merge
   that runs twice, and the latches of all pages of a split, which are held for longer.
