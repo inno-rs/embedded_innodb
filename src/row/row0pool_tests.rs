@@ -16,7 +16,10 @@ mod tests {
     use rstest::rstest;
 
     use crate::{
-        btr::{btr0io::BtrIo, btr0pcur::BtrPcur, btr0types::BTR_SEARCH_LEAF},
+        btr::{
+            btr0btr::btr_get_size, btr0io::BtrIo, btr0pcur::BtrPcur,
+            btr0types::BTR_SEARCH_LEAF,
+        },
         buf::pool::{BufferPool, PoolImpl},
         fut::fut0fut::{FilePages, PageLatch, waiting},
         innodb::innodb0types::{DbErr, PageId, TrxId},
@@ -39,10 +42,13 @@ mod tests {
         },
         srv::KeyFormat,
         tests::{
-            test0pool::pool_from_env,
+            test0pool::{PoolOpts, pool_from_env},
             test0utils::{full_tests, key_formats},
         },
-        trx::{trx0purge::TrxPurge, trx0trx::Trx},
+        trx::{
+            trx0purge::TrxPurge, trx0trx::Trx, trx0types::TrxState,
+            trx0undo::Xid,
+        },
     };
 
     /// `c1 -> (c2, c3)`.
@@ -726,6 +732,109 @@ mod tests {
         #[values(TYPED, NORMALIZED, PREFIX)] formats: Formats,
     ) {
         crash_matrix(PoolImpl::Array, formats).await;
+    }
+
+    /// What a transaction leaves behind that a crash meets before its end, is
+    /// removed once it ends: deleted rows, old entries of the secondary indexes
+    /// and the pages of replaced long values. A rollback changes nothing.
+    #[rstest]
+    #[case::commit(true, true, 1)]
+    #[case::commit_after_more_starts(true, true, 3)]
+    #[case::rollback(true, false, 1)]
+    #[case::rollback_after_more_starts(true, false, 3)]
+    #[case::open(false, false, 1)]
+    #[tokio::test]
+    async fn purge_after_a_recovered_transaction(
+        #[case] is_prepared: bool,
+        #[case] commits: bool,
+        #[case] n_starts: usize,
+    ) {
+        /// A long value of 3 pages, besides what is in the row.
+        fn long(version: u8) -> Vec<u8> {
+            vec![version; 40_000]
+        }
+        /// The delete-marked records of each index, and the pages of the
+        /// long values: all rows are in the root.
+        async fn in_use(e: &Env, t: &RowTable) -> ([usize; 3], usize) {
+            let mut marked = [0; 3];
+            for (n, index) in marked.iter_mut().zip(&t.indexes) {
+                *n = e.keys(index).await.iter().filter(|k| k.1).count();
+            }
+            let mut io = e.io.mtr().await.unwrap();
+            let def = &t.clust().def;
+            let pages = btr_get_size(&mut io, def, true).await.unwrap();
+            io.commit().await.unwrap();
+            (marked, pages)
+        }
+
+        let opts = PoolOpts::new(pool_from_env(), 512);
+        let mut e = Env::new_pool_with(opts.clone(), KeyFormat::Typed).await;
+        let t = Arc::new(e.t1(true).await);
+        let (mut e, ..) =
+            Env::open(e.shutdown().await, opts.clone()).await.unwrap();
+        let env = e.row_env(&[&t]);
+        let begin = || e.sys.trx_begin(IsolationLevel::RepeatableRead);
+        let trx = begin().await.unwrap();
+        let mut before = Model::new();
+        for c1 in 0..10 {
+            let v = (c2_of(c1, 0), long(c1 as u8));
+            insert(&env, &trx, &t, c1, &v).await;
+            before.insert(c1, v);
+        }
+        trx.commit().await.unwrap();
+        assert_eq!(in_use(&e, &t).await, ([0; 3], 30));
+
+        let trx = begin().await.unwrap();
+        trx.set_support_xa(true);
+        let mut after = before.clone();
+        for (&c1, old) in &before {
+            let new = match c1 {
+                0..3 => {
+                    delete(&e, &env, &trx, &t, c1).await;
+                    after.remove(&c1);
+                    continue;
+                }
+                3..6 => (c2_of(c1, 1), old.1.clone()),
+                _ => (old.0.clone(), long(100 + c1 as u8)),
+            };
+            update(&e, &env, &trx, &t, c1, old, &new).await;
+            after.insert(c1, new);
+        }
+        if is_prepared {
+            let xid = Xid { format_id: 1, ..Xid::default() };
+            trx.prepare(xid).await.unwrap();
+        }
+        let id = trx.id();
+        std::mem::forget(trx);
+        drop(env);
+
+        let mut recovered = Vec::new();
+        for start in 0..n_starts {
+            let log = &e.pool.as_ref().unwrap().log;
+            log.flush_up_to(log.get_lsn()).await.unwrap();
+            recovered.clear();
+            let dir = if start == 1 { e.shutdown().await } else { e.crash() };
+            (e, _, recovered) = Env::open(dir, opts.clone()).await.unwrap();
+            assert_eq!(recovered.len(), 1);
+        }
+        let env = e.row_env(&[&t]);
+        let trx = &recovered[0];
+        assert_eq!(trx.id(), id);
+        assert_eq!(trx.state() == TrxState::Prepared, is_prepared);
+        let (model, pages) = if commits {
+            trx.commit().await.unwrap();
+            (after, 21)
+        } else {
+            trx.rollback(&mut env.undoer()).await.unwrap();
+            (before, 30)
+        };
+        let purge = TrxPurge::new(&e.sys);
+        purge.run_until_idle(&mut env.purger()).await.unwrap();
+        assert_eq!(in_use(&e, &t).await, ([0; 3], pages));
+        e.validate(&t).await;
+        let (rows, c2) = contents(&e, &t).await;
+        assert!(rows == model);
+        assert!(c2.iter().eq(model.values().map(|v| &v.0)));
     }
 
     // -----------------------------------------------------------------

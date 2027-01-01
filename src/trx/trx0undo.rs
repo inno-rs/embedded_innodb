@@ -1169,6 +1169,9 @@ pub fn trx_undo_mem_create_at_db_start<IO: FspIo + ?Sized>(
     undo.table_id = table_id;
     undo.state = state;
     undo.size = size;
+    // Nothing on the pages says it before the log is in the history, so purge
+    // looks at each record. 1.0.6 takes `FALSE`, and purge skips the log.
+    undo.del_marks = undo_type == TrxUndoType::Update;
     // A segment being freed has an inconsistent page list.
     if state != TrxUndoState::ToFree {
         undo.last_page_no = last_addr.page_no;
