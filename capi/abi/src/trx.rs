@@ -15,7 +15,8 @@ use innodb::api::{
 use crate::{
     state::{
         CallbackFuture, ThreadRuntime, block_on, block_on_if_it_waits, c_enum,
-        cstr, current, err_guard, guard, invalid,
+        cstr, current, err_guard, guard, has_stack, invalid,
+        needs_helper_thread,
     },
     types::*,
 };
@@ -133,13 +134,22 @@ pub unsafe extern "C" fn ib_trx_release(ib_trx: ib_trx_t) -> ib_err_t {
 }
 
 /// The last call of a transaction that has only read is one of the most
-/// frequent.
+/// frequent. Most others have nothing to wait for but the log, and only that
+/// needs the runtime.
 pub(crate) fn commit(t: OwnTrx) -> Result<Option<u64>, Error> {
-    let OwnTrx { trx, rt } = t;
-    match trx.has_only_read() {
-        true => block_on_if_it_waits(&rt, trx.commit_with_lsn())?,
-        false => block_on(&rt, trx.commit_with_lsn())?,
+    let OwnTrx { mut trx, rt } = t;
+    if trx.has_only_read() {
+        return block_on_if_it_waits(&rt, trx.commit_with_lsn())?;
     }
+    // Once the commit has begun, its log write must not fail for want of a
+    // thread: the error would say that it was rolled back.
+    if has_stack()
+        && !needs_helper_thread()
+        && let Some(r) = trx.commit_now(|write| block_on(&rt, write))
+    {
+        return r;
+    }
+    block_on(&rt, trx.commit_with_lsn())?
 }
 
 /// `ib_trx_commit`: commits and frees the handle (whatever the result).

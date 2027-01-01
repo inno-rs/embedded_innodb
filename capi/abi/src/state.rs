@@ -325,6 +325,12 @@ pub(crate) fn has_stack() -> bool {
     stacker::remaining_stack().is_some_and(|n| n >= MIN_STACK)
 }
 
+/// Whether the thread belongs to another Tokio runtime, so that [`block_on`]
+/// needs a helper thread. Only then can it fail, because there may be none.
+pub(crate) fn needs_helper_thread() -> bool {
+    tokio::runtime::Handle::try_current().is_ok() && !IN_CALL.get()
+}
+
 /// Runs a future of the async API to completion on `rt` and returns its
 /// output.
 ///
@@ -339,8 +345,7 @@ where
 {
     // Tokio moves the future several times, and it can be 8 KiB large.
     let f = pin!(f);
-    let in_runtime = tokio::runtime::Handle::try_current().is_ok();
-    if in_runtime && !IN_CALL.get() {
+    if needs_helper_thread() {
         return block_on_helper_thread(rt, f);
     }
     Ok(stacker::maybe_grow(MIN_STACK, CALL_STACK, || {

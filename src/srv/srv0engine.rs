@@ -1641,12 +1641,11 @@ impl Srv {
     /// `flush_log_at_trx_commit` says (`trx_commit_off_kernel`).
     ///
     /// [`Trx::commit`]: crate::trx::trx0trx::Trx::commit
-    pub async fn commit_log_write(&self) -> Result<(), DbErr> {
+    pub fn count_commit_log_write(&self) {
         self.stats.mine().log_write_reqs.fetch_add(1, Ordering::Relaxed);
         if self.trx_sys.flush_log_at_trx_commit() == 1 {
             self.stats.mine().log_flushes.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(())
     }
 
     /// Wakes the purge task for a full purge. Without this, it looks once a

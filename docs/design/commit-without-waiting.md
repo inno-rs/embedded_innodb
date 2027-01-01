@@ -79,8 +79,8 @@ The lock table comes after the list has been released. So step 5 adds nothing to
 **An error in step 2** is only possible if the engine has stopped writing since the check. Then the short way returns this error, and the caller does what the ordinary way does
 after a failed commit. The locks stay until then.
 
-**The log write (7)** can wait, so it isn't a part of the function. The function returns the commit LSN and the transaction has ended. A C call then writes the log on its
-own thread, if it is alone. In Rust, the write stays in an operation that goes on if the
+**The log write (7)** can wait, so it isn't a part of the function. The function returns the commit LSN and the transaction has ended. With `flush_log_at_trx_commit=0` nothing is to be written, and the commit is
+over without a future. Otherwise a C call writes the log on its own thread, if it is alone. In Rust, the write stays in an operation that goes on if the
 caller gives up. Its future is small.
 
 The count of the operation from step 1 of the first half doesn't end with the function. It lasts until this write has ended, also if a C call
@@ -130,7 +130,7 @@ Transactions per second on a quiet machine, medians of nine rounds, with three t
 
 With one client, that is 19 % more. With 8 and 32 clients the ranges overlap, so the 3 % there aren't certain. With 1, the disk decides.
 
-A C call still enters the runtime for the log write, which costs about 400 instructions.
+A C call enters the runtime only if the log has to be written (`Trx::commit_now`).
 
 Updates and deletes came later, and both ways used the same steps by then. So less was left to save. Counted with one client and `flush_log_at_trx_commit=0`,
 for a transaction that changes one row:

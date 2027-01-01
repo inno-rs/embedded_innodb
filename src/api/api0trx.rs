@@ -474,13 +474,30 @@ impl Trx {
                 .is_some_and(|t| t.id() == 0 && t.owner_latch_mode().is_none())
     }
 
-    /// Commits without waiting ([`ITrx::try_commit`]), and returns the write of
-    /// the log, which ends even if it is dropped. `None` if it isn't
-    /// possible: then nothing has changed.
-    fn try_commit<'t>(
+    /// [`Self::commit_with_lsn`] for a caller that is no future: `wait` is
+    /// called only if the log has to be written. `None` if the commit can't
+    /// do without waiting: then nothing has changed.
+    #[doc(hidden)]
+    pub fn commit_now(
         &mut self,
-        t: &'t Arc<ITrx>,
-    ) -> Option<Finish<'t, Option<Lsn>>> {
+        wait: impl FnOnce(
+            Finish<'_, Option<Lsn>>,
+        ) -> Result<
+            std::result::Result<Option<Lsn>, innodb0types::DbErr>,
+        >,
+    ) -> Option<Result<Option<Lsn>>> {
+        let t = self.trx.clone()?;
+        Some(match self.try_commit(&t)? {
+            ShortCommit::Ended(r) => r,
+            ShortCommit::Writes(f) => {
+                wait(f).and_then(|r| r.map_err(Error::from))
+            }
+        })
+    }
+
+    /// Commits without waiting ([`ITrx::try_commit`]), up to the write of the
+    /// log. `None` if it isn't possible: then nothing has changed.
+    fn try_commit<'t>(&mut self, t: &'t Arc<ITrx>) -> Option<ShortCommit<'t>> {
         if !self.is_ready() || t.owner_latch_mode().is_some() {
             return None;
         }
@@ -488,35 +505,45 @@ impl Trx {
         // A shutdown waits for this, and then for the write. In between, it
         // would find neither.
         let running = srv.trx_sys.begin_read().ok()?;
-        let lsn = t.try_commit()?;
-        if lsn.is_ok() {
-            self.trx = None;
+        let log = &srv.io.pool_stack()?.log;
+        let lsn = match t.try_commit()? {
+            Ok(lsn) => lsn,
+            Err(e) => return Some(ShortCommit::Ended(Err(e.into()))),
+        };
+        self.trx = None;
+        let _id = t.id();
+        let mode = srv.trx_sys.flush_log_at_trx_commit();
+        if let Some(r) = log.nothing_to_write(mode) {
+            if r.is_ok() {
+                probe!(
+                    locked,
+                    TrxCommitted {
+                        trx: _id,
+                        lsn: Some(lsn),
+                        flush_mode: mode
+                    }
+                );
+                after_short_commit(srv);
+            }
+            let r = r.map(|()| Some(lsn)).map_err(Error::from);
+            return Some(ShortCommit::Ended(r));
         }
         let engine = self.engine.clone();
-        let _id = t.id();
         let write = t.finish_with(|| async move {
             let srv = engine.started();
-            let lsn = lsn?;
             // Before the log write: a test that stops there holds the log.
             probe!(stop);
-            let mode = srv.trx_sys.flush_log_at_trx_commit();
             srv.io.commit_log_write(mode).await?;
             probe!(TrxCommitted {
                 trx: _id,
                 lsn: Some(lsn),
                 flush_mode: mode
             });
-            srv.commit_log_write().await?;
-            let purge_due = srv.trx_sys.take_purge_due();
-            #[cfg(test)]
-            let purge_due = purge_due && !is_planted(Plant::PurgeNotWoken);
-            if purge_due {
-                srv.wake_purge_for_logs();
-            }
+            after_short_commit(srv);
             Ok(Some(lsn))
         });
         drop(running);
-        Some(write)
+        Some(ShortCommit::Writes(write))
     }
 
     /// Releases the schema latch, if any (the end of a transaction).
@@ -557,8 +584,15 @@ impl Trx {
         let Some(t) = self.trx.clone() else {
             return Err(Error::new(DbErr::Error));
         };
-        if let Some(written) = self.try_commit(&t) {
-            return written.await.map_err(Error::from);
+        match self.try_commit(&t) {
+            Some(ShortCommit::Ended(r)) => {
+                probe!(stop);
+                return r;
+            }
+            Some(ShortCommit::Writes(f)) => {
+                return f.await.map_err(Error::from);
+            }
+            None => {}
         }
         let latch = t.take_owner_latch();
         // The operation gets the handle, because the caller may drop this.
@@ -601,7 +635,7 @@ impl Trx {
                 srv.io.commit_log_write(0).await?;
             }
             if started {
-                srv.commit_log_write().await?;
+                srv.count_commit_log_write();
             }
             // Purge also looks once a second: for less, and after the end of
             // a read view that has held it up.
@@ -1631,6 +1665,25 @@ pub(super) async fn create_table_low(
         ddl.create_index(latch, &ops.dtrx, proto).await.map_err(ddl_err)?;
     }
     Ok(table.id)
+}
+
+/// What [`Trx::try_commit`] leaves to do.
+enum ShortCommit<'t> {
+    /// Nothing: no log has to be written.
+    Ended(Result<Option<Lsn>>),
+    /// The write of the log, which ends even if it is dropped.
+    Writes(Finish<'t, Option<Lsn>>),
+}
+
+/// The end of a short commit, after the write of its log.
+fn after_short_commit(srv: &Srv) {
+    srv.count_commit_log_write();
+    let purge_due = srv.trx_sys.take_purge_due();
+    #[cfg(test)]
+    let purge_due = purge_due && !is_planted(Plant::PurgeNotWoken);
+    if purge_due {
+        srv.wake_purge_for_logs();
+    }
 }
 
 impl Drop for Trx {

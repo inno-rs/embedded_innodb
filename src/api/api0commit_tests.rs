@@ -164,6 +164,49 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
     trx.commit().await.unwrap_err();
 }
 
+/// A caller that is no future, as in C. It waits only for the write of the log,
+/// when the transaction has ended already, and not at all if nothing is to be
+/// written. If the commit has to wait for something else, it isn't begun.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_waits_only_for_the_log(#[values(0, 1, 2)] flush_mode: u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let srv = e.srv().unwrap().clone();
+    srv.trx_sys.set_flush_log_at_trx_commit(flush_mode);
+    let mut trx = begin(&e).await;
+    let mut c = open(&e, &trx, "db/t").await;
+    insert(&mut c, 1, 60).await.unwrap();
+    drop(c);
+    let undo = undo_page(&trx).await;
+    let before = in_memory(&srv).await;
+    let held = srv.stack.pool.try_get(undo, LatchMode::Shared).unwrap();
+    assert!(trx.commit_now(|_| unreachable!("it has begun")).is_none());
+    drop(held);
+    assert_eq!(in_memory(&srv).await, before);
+
+    let mut waits = 0;
+    let lsn = trx.commit_now(|write| {
+        waits += 1;
+        assert_eq!(srv.trx_sys.trx_list().len(), 0);
+        assert_eq!(srv.lock_sys.n_locks(), 0);
+        assert!(srv.trx_sys.has_unfinished(), "a shutdown waits");
+        let rt = tokio::runtime::Handle::current();
+        Ok(tokio::task::block_in_place(|| rt.block_on(write)))
+    });
+    let lsn = lsn.unwrap().unwrap().unwrap();
+    assert_eq!(waits, u32::from(flush_mode != 0));
+    assert!(lsn > before.0);
+    assert!(!srv.trx_sys.has_unfinished());
+    assert_eq!((srv.trx_sys.trx_list().len(), srv.lock_sys.n_locks()), (0, 0));
+    let log = log(&srv);
+    assert!(flush_mode == 0 || log.written_to_all_lsn() >= lsn);
+    assert!(flush_mode != 1 || log.flushed_to_disk_lsn() >= lsn);
+    drop(trx);
+    assert!(rows(&e, "db/t").await.contains(&(1, 60)));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// The same for a transaction that has updated or deleted a row. It takes its
 /// number only if it has all pages.
 async fn a_change_waits_for_each_page() {

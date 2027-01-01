@@ -204,6 +204,26 @@ pub struct TrxInner {
     pub trx_locks: std::collections::HashSet<LockId>,
 }
 
+/// What a commit needs to know of a transaction that has begun.
+#[derive(Clone, Copy)]
+struct Begun {
+    rseg_id: Option<usize>,
+    no: u64,
+}
+
+impl TrxInner {
+    /// `None` if it hasn't.
+    fn begun(&self) -> Result<Option<Begun>, DbErr> {
+        match self.state {
+            TrxState::NotStarted => Ok(None),
+            TrxState::Active | TrxState::Prepared => {
+                Ok(Some(Begun { rseg_id: self.rseg_id, no: self.no }))
+            }
+            TrxState::CommittedInMemory => Err(DbErr::Error),
+        }
+    }
+}
+
 /// A change of a table definition by a transaction.
 #[derive(Clone, Debug)]
 struct DdlTable {
@@ -940,7 +960,14 @@ impl Trx {
         }
         probe!(CommitBegins { has_pages: false });
         let Committed { id, lsn, to_free } = loop {
-            match sys.io().step(|m| self.commit_step(m)).await? {
+            let step = |m: &mut EnvMtr<'_>| {
+                let begun = self.inner.lock().begun()?;
+                match begun {
+                    Some(begun) => self.commit_step(m, begun),
+                    None => Ok(Err(CommitStop::NotStarted)),
+                }
+            };
+            match sys.io().step(step).await? {
                 Ok(done) => break done,
                 Err(CommitStop::NotStarted) => return Ok(None),
                 Err(CommitStop::Ids(next)) => {
@@ -977,16 +1004,10 @@ impl Trx {
         &self,
         sys: &TrxSys,
     ) -> Result<Option<u64>, DbErr> {
-        let no = {
-            let inner = self.inner.lock();
-            match inner.state {
-                TrxState::NotStarted => return Ok(None),
-                TrxState::Active | TrxState::Prepared => {}
-                TrxState::CommittedInMemory => return Err(DbErr::Error),
-            }
-            inner.no
+        let Some(begun) = self.inner.lock().begun()? else {
+            return Ok(None);
         };
-        self.leave_list(sys, no, None);
+        self.leave_list(sys, begun.no, None);
         Ok(Some(self.end_commit(sys)))
     }
 
@@ -1001,7 +1022,7 @@ impl Trx {
         }
         let sys = self.sys().ok()?;
         let stack = sys.io().pool_stack()?;
-        let rseg_id = {
+        let begun = {
             let inner = self.inner.lock();
             let is_plain = inner.state == TrxState::Active
                 && inner.dict_operation == TrxDictOp::None
@@ -1011,7 +1032,7 @@ impl Trx {
             if !is_plain || self.ddl_lock.lock().is_some() {
                 return None;
             }
-            inner.rseg_id?
+            inner.begun().ok()??
         };
         let mut m = EnvMtr::Pool(
             Mtr::with_env(&stack.pool, &stack.log, &stack.env).with_room(),
@@ -1025,7 +1046,7 @@ impl Trx {
             if let Some(undo) = &logs.insert_undo {
                 let p =
                     undo_page(&mut m, undo.space, undo.hdr_page_no).ok()?;
-                let rseg = sys.rseg(rseg_id)?.lock();
+                let rseg = sys.rseg(begun.rseg_id?)?.lock();
                 if !trx_undo_will_be_cached(&p, &rseg, undo) {
                     return None;
                 }
@@ -1038,7 +1059,7 @@ impl Trx {
             sys.lock_sys().release(TrxId(self.id()));
             shuttle_tests::let_others_run(100);
         }
-        match self.commit_step(&mut m) {
+        match self.commit_step(&mut m, begun) {
             Ok(Ok(done)) => match (done.lsn, done.to_free) {
                 (Some(lsn), None) => Some(Ok(lsn)),
                 _ => Some(Err(DbErr::Error)),
@@ -1058,22 +1079,10 @@ impl Trx {
     fn commit_step(
         &self,
         m: &mut EnvMtr<'_>,
+        Begun { rseg_id, mut no }: Begun,
     ) -> Result<Result<Committed, CommitStop>, Stop> {
         let sys = self.sys()?;
         let id = self.id();
-        let (rseg_id, mut no) = {
-            let inner = self.inner.lock();
-            match inner.state {
-                TrxState::NotStarted => {
-                    return Ok(Err(CommitStop::NotStarted));
-                }
-                TrxState::Active | TrxState::Prepared => {}
-                TrxState::CommittedInMemory => {
-                    return Err(DbErr::Error.into());
-                }
-            }
-            (inner.rseg_id, inner.no)
-        };
         let (mut insert, mut update) = {
             let logs = self.undo.lock();
             (logs.insert_undo.clone(), logs.update_undo.clone())
@@ -1225,22 +1234,35 @@ impl Trx {
             shuttle_tests::let_others_run(1_000);
         }
         self.has_ended.store(true, Ordering::Release);
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::VIEW_CLOSED_EARLY) {
+            self.close_read_view();
+            shuttle_tests::let_others_run(20);
+        }
         if id != 0 {
             // lock_release_off_kernel; no trx latch is held.
             sys.lock_sys().release(TrxId(id));
         }
-        self.close_read_view();
-        *self.undo.lock() = TrxUndoLogs::default();
         self.reset();
         // Not before the changes can be seen: the next DDL must find them.
         *self.ddl_lock.lock() = None;
         id
     }
 
-    /// The end of a commit: the transaction can start again.
+    /// The end of a commit: the read view is closed, and the transaction can
+    /// start again. For others that is one step.
     fn reset(&self) {
+        #[cfg(all(test, innodb_shuttle))]
+        let mut late = None;
         let scans = {
+            let mut undo = self.undo.lock();
             let mut inner = self.inner.lock();
+            #[cfg(all(test, innodb_shuttle))]
+            if bug_is_planted(shuttle_tests::VIEW_CLOSED_LATE) {
+                late = inner.read_view.take();
+            }
+            drop(inner.read_view.take());
+            *undo = TrxUndoLogs::default();
             inner.savepoints.clear();
             inner.state = TrxState::NotStarted;
             inner.rseg_id = None;
@@ -1255,6 +1277,11 @@ impl Trx {
             inner.dropped_indexes.extend(dropped);
             std::mem::take(&mut inner.scans)
         };
+        #[cfg(all(test, innodb_shuttle))]
+        if late.is_some() {
+            shuttle_tests::let_others_run(20);
+            drop(late);
+        }
         for pages in scans.iter().filter_map(Weak::upgrade) {
             let own = pages.lock().take();
             drop(own);
