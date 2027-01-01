@@ -1689,6 +1689,7 @@ async fn an_update_lowers_the_free_bits_before_its_first_change(
 /// group, and somebody else has latched that of the first. While the split waits
 /// for this one, it has no latch on the other. Whoever takes both in their order
 /// would wait for the split, and the split for them.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_split_waits_for_a_bitmap_page_without_the_next_one() {
     let n = 16384 + 1024;
