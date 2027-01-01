@@ -1503,8 +1503,12 @@ mod tests {
         const NOTHING: Duration = Duration::from_millis(100);
         /// For a loop that sleeps most of the time.
         const ALL: u32 = 3600;
+        // The busy loop of the test may get little of a crowded processor, and
+        // must be found for its own reason.
+        let busy = std::env::var(HANG_ENV).is_ok_and(|kind| kind == "busy");
+        let all = if busy { u32::MAX } else { ALL };
         let (mut since, mut then) = (0, Duration::ZERO);
-        for nap in 1..=ALL {
+        for nap in 1..=all {
             std::thread::sleep(NAP / faster);
             let used = processor_time(libc::CLOCK_PROCESS_CPUTIME_ID)
                 .saturating_sub(processor_time(libc::CLOCK_THREAD_CPUTIME_ID));
