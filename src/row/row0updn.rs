@@ -56,7 +56,7 @@ use crate::{
         row0env::RowEnv,
         row0ext::{BtrExtern, RowExt},
         row0ins::{
-            BoxFut, EntryStep, FkCtx, FkNode, row_ins_index_entry,
+            BoxFut, EntryStep, FkCtx, FkNode, Rest, row_ins_index_entry,
             row_upd_check_references_constraints, row_upd_index_is_referenced,
             store_long_values,
         },
@@ -165,6 +165,24 @@ impl UpdNode {
             ext: None,
             upd_row: None,
             upd_ext: None,
+        }
+    }
+
+    /// The node of a statement of `trx_id` that has deleted `row` from the
+    /// indexes before `index_pos` ([`row_try_change`]).
+    pub(crate) fn rest_of_delete(
+        table: Arc<RowTable>,
+        row: DTuple,
+        index_pos: usize,
+        trx_id: u64,
+    ) -> Self {
+        UpdNode {
+            is_delete: true,
+            state: UpdState::UpdateAllSec,
+            index_pos,
+            trx_id,
+            row: Some(row),
+            ..Self::new(table)
         }
     }
 
@@ -736,6 +754,17 @@ pub async fn row_update_for_client(
     let savept = trx.savept_take();
     node.state = UpdState::UpdateClustered;
     node.step = EntryStep::Old;
+    row_update_from(env, trx, node, savept).await
+}
+
+/// [`row_update_for_client`] from where `node` is. `savept` is from before the
+/// statement.
+pub(crate) async fn row_update_from(
+    env: &RowEnv,
+    trx: &Arc<Trx>,
+    node: &mut UpdNode,
+    savept: TrxSavept,
+) -> Result<(), DbErr> {
     loop {
         let (r, wait) = row_upd_step(env, trx, node).await;
         match r {
@@ -764,16 +793,25 @@ pub async fn row_update_for_client(
     }
 }
 
+/// A row that isn't deleted from all indexes yet.
+pub(crate) struct RestOfDelete {
+    /// The row as it was.
+    pub(crate) row: DTuple,
+    pub(crate) rest: Rest,
+}
+
 /// [`row_update_for_client`] of the row at `pcur`, if that takes no waiting
 /// and no read: an update in place that changes no column of any index, or a
-/// delete mark without an `update`, if there is no other index.
+/// delete mark without an `update`, which the other indexes get, too.
 /// `None`: it has to wait, or it is one of the rarer cases. Then no page has
 /// changed, and the caller goes the ordinary way. The transaction may have got
 /// its id and the IX lock, which that needs, too. After an error, the caller
 /// has to roll back to the savepoint ([`RowEnv::handle_error`]).
 ///
 /// First this decides, and may return `None`. Then it changes pages, and
-/// never waits. The caller has the turn of `trx`. The design is in
+/// never waits. If another index than the clustered one would have to wait,
+/// the caller has to go on with the [`RestOfDelete`], before anybody else
+/// can use the transaction. The caller has the turn of `trx`. The design is in
 /// `docs/design/update-without-waiting.md`.
 pub(crate) fn row_try_change(
     env: &RowEnv,
@@ -781,7 +819,7 @@ pub(crate) fn row_try_change(
     table: &Arc<RowTable>,
     pcur: &BtrPcur,
     update: Option<&Upd>,
-) -> Option<Result<(), (DbErr, TrxSavept)>> {
+) -> Option<Result<Option<RestOfDelete>, (DbErr, TrxSavept)>> {
     let index = table.clust();
     let def = &index.def;
     if !index.is_unique()
@@ -789,7 +827,6 @@ pub(crate) fn row_try_change(
         || table.dict.zip_size() != 0
         || table.has_foreign_keys()
         || env.sys.dml_needed_delay() != 0
-        || update.is_none() && table.indexes.len() != 1
         || update.is_some_and(|u| {
             row_upd_changes_some_index_ord_field_binary(table, u)
         })
@@ -854,6 +891,14 @@ pub(crate) fn row_try_change(
         return None;
     }
     let fields: Vec<usize>;
+    // The entries of the other indexes are found with it.
+    let row = match update.is_none() && table.indexes.len() > 1 {
+        true => {
+            let rec = RecCopy::from_buf(p, rec, def).ok()?;
+            Some(try_row_build(table, &rec, None).ok()?.0)
+        }
+        false => None,
+    };
     let (op, cmpl_info) = match &update {
         None => (ModifyOp::DelMark, 0),
         Some(u) => {
@@ -894,7 +939,43 @@ pub(crate) fn row_try_change(
     // After an error, the undo record is there
     // without its change, and the rollback finds none.
     let committed = mtr.commit_now().map(|_| ());
-    Some(r.and(committed).map_err(|e| (e, savept)))
+    drop(log_room);
+    let r = r.and(committed).and_then(|()| {
+        let Some(row) = row else { return Ok(None) };
+        let index_pos = try_mark_further(env, trx, table, &row)?;
+        let is_all = index_pos == table.indexes.len();
+        let rest = Rest { index_pos, savept };
+        Ok((!is_all).then_some(RestOfDelete { row, rest }))
+    });
+    Some(r.map_err(|e| (e, savept)))
+}
+
+/// The part of [`row_try_change`] after the clustered index, for a delete of
+/// `row`. As in the ordinary way, each entry has a mini-transaction of its own.
+/// Returns the first index whose entry isn't marked, or the number of indexes.
+fn try_mark_further(
+    env: &RowEnv,
+    trx: &Arc<Trx>,
+    table: &Arc<RowTable>,
+    row: &DTuple,
+) -> Result<usize, DbErr> {
+    let mut rt = RowTrx::new(trx, &env.sys, env.sys.lock_sys(), table);
+    for (pos, index) in table.indexes.iter().enumerate().skip(1) {
+        if index.is_dropped() {
+            continue;
+        }
+        probe!(locked, NextIndex { pos });
+        let entry = row_build_index_entry(row, None, index)
+            .ok_or(DbErr::Corruption)?;
+        let r =
+            env.io.try_step(|io| mark_sec_step(io, &mut rt, index, &entry));
+        match r {
+            Some(Ok(_)) => {}
+            Some(Err(e)) if e != DbErr::LockWait => return Err(e),
+            _ => return Ok(pos),
+        }
+    }
+    Ok(table.indexes.len())
 }
 
 /// `ib_calc_diff` (without the NOT NULL check, which the API does): the

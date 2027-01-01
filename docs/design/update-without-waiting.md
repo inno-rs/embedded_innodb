@@ -19,14 +19,14 @@ after `None`. The async functions do the same.
 The short way returns `None` unless all of this holds:
 
 - The table has a primary key and no foreign key in either direction, and isn't compressed.
-- A delete: the table has no other index, because the entries of the row there must be marked as well.
 - An update changes no column of the primary key or of another index, and every new value takes as many bytes as the old one. So the record is changed in place.
 - The row has no value that is stored outside the page.
 - The row isn't marked as deleted. If it is, the ordinary way returns the error.
 - Purge doesn't ask for a delay.
 - The cursor has a stored position. A search without a lock by the whole key doesn't store one.
 
-A delete only sets the mark of the record, so the size doesn't matter for it.
+A delete only sets the mark of the record, so the size doesn't matter for it. It also marks the entries of the row in
+[the other indexes](#the-other-indexes).
 
 ## The first half: decide
 
@@ -71,7 +71,7 @@ the record isn't known exactly before it is written, so the check uses an upper 
 | | Step | If it fails |
 |---|---|---|
 | 10 | Write the undo record, in the mini-transaction that has latched the page of the row | Only if the undo page is damaged. The engine stops if that page has changed already |
-| 11 | Change the record in place, or set its delete mark, with the id of the transaction and the pointer to the undo record | Only if the page is damaged. The engine stops if it has changed already. Otherwise step 12 commits the undo record alone, the result is `Some(error)`, and `Cursor::undo_failed` rolls the statement back |
+| 11 | Change the record in place, or set its delete mark, with the id of the transaction and the pointer to the undo record | Only if the page is damaged. The engine stops if it has changed already. Otherwise step 12 commits the undo record alone, the result is `Some(error)`, and `Cursor::end_change` rolls the statement back |
 | 12 | Commit the mini-transaction, release the pages and then the mutexes of step 9 | The commit can only fail if the log has failed. The engine stops, as in the ordinary way |
 
 Both ways call the same functions for step 11 (`update_in_place_on` and `del_mark_clust_on`), and
@@ -84,6 +84,18 @@ so a rollback has nothing to do for it. Nothing between the steps is `async`, so
 One thing differs from an insert. Others can want the page with the undo record: purge, and readers that need an older version of
 a row, because it also has the logs of older transactions. They wait until the change is committed. The change itself waits for nobody while it has
 the page, so this can't become a deadlock.
+
+## The other indexes
+
+An update that takes the short way changes no other index. A delete marks the entry of the row in each of them, as
+[an insert adds one](insert-without-waiting.md#the-other-indexes): with the step of the ordinary way (`mark_sec_step`), in a
+mini-transaction of its own, and without an undo record. The old row is copied before its record is marked, because the entries are
+found with it. An entry needs an X lock. If nobody is in the way, no lock is made, as in the ordinary way, because the page with the
+mark says from then on that somebody active may have changed the entry.
+
+If a page is missing or latched, or others have a lock on the entry, the result is `Some(half)`, and `Cursor::end_change` goes on in
+the ordinary way with that index. All that is said there about the turn of the transaction, a dropped call, an error, a panic
+and a crash holds here as well. A rollback takes the mark off the entries that have one.
 
 ## The lock on the table
 
@@ -156,10 +168,12 @@ with this mutex: before the changes above, a transaction with eight threads wait
 - The power fails at each step while a transaction updates or deletes rows, with all three pools. The test finds a planted mistake that logs the row
   without its undo record.
 - With Shuttle, several transactions change the same rows, with and without a lock from a search. No change is lost.
+- Deletes stop at each page and at a lock in another index, go on, are dropped, wait too long, or meet a crash or a panic, as
+  for an insert. Shuttle rolls their transaction back meanwhile.
 - The lock on the table: all four modes when it is free, and eight reasons why it isn't granted at once. The ordinary way then gets
   the lock or finds the error. A test also drops or truncates the table just between the first check and the lock.
 
 ## What comes later
 
-- **Tables with secondary indexes**, for inserts as well.
+- **Updates of the columns of other indexes.**
 - **Updates that change the size of a row**, if the page has room.

@@ -72,7 +72,10 @@ use crate::{
             tuple_of,
         },
         row0upd::{Upd, UpdField, dfield_datas_are_binary_equal},
-        row0updn::{UpdNode, row_try_change, row_update_for_client},
+        row0updn::{
+            RestOfDelete, UpdNode, row_try_change, row_update_for_client,
+            row_update_from,
+        },
         row0vers::{VersionWait, held_user_rec},
     },
     srv::Srv,
@@ -106,6 +109,8 @@ enum Left {
     Failed(InnerErr),
     /// The row isn't in all indexes yet.
     Insert(InsNode),
+    /// The row isn't deleted from all indexes yet.
+    Delete(Box<UpdNode>),
 }
 
 impl Left {
@@ -128,6 +133,12 @@ impl Left {
                 Left::Insert(mut node) => {
                     row_insert_from(env, &me, &mut node, savept).await?;
                     let n = &s.stats.mine().rows_inserted;
+                    n.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
+                Left::Delete(mut node) => {
+                    row_update_from(env, &me, &mut node, savept).await?;
+                    let n = &s.stats.mine().rows_deleted;
                     n.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 }
@@ -902,7 +913,7 @@ impl<'t> Cursor<'t> {
         let r = t.run_part(|| {
             let (left, savept) =
                 match row_try_change(env, t, &l.rt, &l.pb.pcur, update)? {
-                    Ok(()) => {
+                    Ok(None) => {
                         let stats = srv.stats.mine();
                         let n = match update {
                             Some(_) => &stats.rows_updated,
@@ -910,6 +921,13 @@ impl<'t> Cursor<'t> {
                         };
                         n.fetch_add(1, Ordering::Relaxed);
                         return Some(Ok(()));
+                    }
+                    Ok(Some(RestOfDelete { row, rest })) => {
+                        let Rest { index_pos, savept } = rest;
+                        let (rt, id) = (l.rt.clone(), t.id());
+                        let node =
+                            UpdNode::rest_of_delete(rt, row, index_pos, id);
+                        (Left::Delete(Box::new(node)), savept)
                     }
                     Err((e, savept)) => (Left::Failed(e), savept),
                 };

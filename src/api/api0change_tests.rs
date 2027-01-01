@@ -1093,7 +1093,11 @@ async fn a_change_asks_for_the_lock_only_without_one() {
     let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
     for (n, change) in [(1, Change::B), (2, Change::Delete)] {
         let old = read(&mut c, 3).await.unwrap();
-        change.run(&mut c, &old, 2).await.unwrap();
+        // The short way of a delete asks differently.
+        match change {
+            Change::Delete => c.delete_row_waiting().await.unwrap(),
+            _ => change.run(&mut c, &old, 2).await.unwrap(),
+        }
         assert_eq!(n_asked(), n);
     }
     drop(c);
