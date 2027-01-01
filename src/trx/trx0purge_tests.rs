@@ -28,12 +28,6 @@ mod tests {
         innodb::innodb0types::DbErr,
         lock::{lock0lock::LockSys, lock0trx::IsolationLevel},
         read::{read0read::ReadView, row0vers::try_get_undo_rec},
-        tests::{
-            test0cancel::{Cut, drop_at},
-            test0event::Recorder,
-            test0missing::{nth, nth_was_missing},
-            test0pool::{BIG_SPACE_POOL, PoolFixture},
-        },
         trx::{
             trx0purge::{
                 CUT_BATCHES, PURGE_BATCH_PAGES, PURGE_DISTANCE, PurgeRec,
@@ -704,6 +698,13 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn purge_stops_at_each_page(#[values(false, true)] dropped: bool) {
+        use crate::tests::{
+            test0cancel::{Cut, drop_at},
+            test0event::Recorder,
+            test0missing::{nth, nth_was_missing},
+            test0pool::{BIG_SPACE_POOL, PoolFixture},
+        };
+
         let mut wanted = None;
         // The first time nothing is missing.
         for n in std::iter::once(usize::MAX - 1).chain(0..1000) {
