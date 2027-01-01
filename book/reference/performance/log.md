@@ -10,6 +10,80 @@ numbers can't be compared with these.
 
 ---
 
+## 2027-01-01 — TPC-C with one thread, part by part (#901)
+
+**What was measured:** the time of TPC-C with one thread in this engine and in InnoDB 1.0.6, which is faster, what each kind of transaction costs, and how much a profile helps
+([issue #901](https://github.com/inno-rs/inno-rs/issues/901)).
+**Commit:** e1a04b4a.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files in memory (`/dev/shm`). Nothing else was running while the time was measured.
+**Build:** this engine with `--profile release-lto`, and with a profile as in `capi/build-with-profile.sh`. 1.0.6 with gcc and `-O2`, and with `-O3 -flto` and a profile, always with its atomics. There are two profiles for each
+engine, one from YCSB A, D, E and F and one from TPC-C itself. The one from YCSB is the fair one, because it knows nothing of the work that is measured.
+**Method:** 8 warehouses, all pages in a pool of 3 GB, `flush_log_at_trx_commit=0`. For the time, the normal mix ran for 5 seconds after 2 seconds of warm-up, five rounds with the programs in random order.
+For the costs, `callgrind` counted 500 transactions of one kind after 200 others, with one thread and simulated caches of 32 KB for code and for data. An instruction belongs to the innermost function of the engine that it
+was compiled from, and that of a library to the part that called it. The allocator is a part of its own here, together with the memory heaps of 1.0.6. In the
+[entry about an insert](#2027-01-01--an-insert-and-a-copy-part-by-part-901), it belongs to the parts that call it, so the parts of the two entries can't be compared one by one.
+
+Transactions per second in the normal mix, the median of five runs. The runs of a program are between 1 and 3 % apart:
+
+|Build|this engine|1.0.6|1.0.6 compared with this engine|
+|---|---:|---:|---:|
+| without a profile | 3 491 | 6 351 | 1.82 times |
+| profile from YCSB | 4 435 | 7 202 | 1.62 times |
+| profile from TPC-C | 4 788 | 8 033 | 1.68 times |
+
+What one transaction costs, counted with the same kind of build for both engines. The last rows are the mean of the normal mix:
+
+|Transaction|Build|instructions|1.0.6|misses for code|1.0.6|misses for data|1.0.6|wrong branches|1.0.6|
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| new order | without a profile | 909 855 | 727 026 | 34 019 | 11 516 | 13 344 | 6 229 | 11 666 | 6 839 |
+| new order | profile from YCSB | 773 366 | 633 559 | 22 188 | 10 023 | 13 033 | 5 855 | 11 681 | 8 056 |
+| new order | profile from TPC-C | 730 047 | 598 372 | 21 607 | 9 715 | 13 002 | 5 684 | 11 163 | 7 647 |
+| payment | without a profile | 344 764 | 334 039 | 13 050 | 3 408 | 4 060 | 2 168 | 4 590 | 2 744 |
+| payment | profile from YCSB | 300 947 | 298 397 | 9 517 | 2 824 | 4 199 | 2 060 | 4 675 | 2 960 |
+| payment | profile from TPC-C | 285 453 | 285 727 | 9 070 | 2 680 | 3 990 | 2 071 | 4 359 | 2 820 |
+| order status | profile from YCSB | 381 255 | 423 878 | 9 663 | 1 645 | 4 606 | 1 704 | 5 174 | 2 955 |
+| delivery | profile from YCSB | 3 243 998 | 2 616 472 | 132 286 | 26 615 | 26 473 | 10 111 | 43 499 | 25 421 |
+| stock level | profile from YCSB | 4 080 184 | 2 568 365 | 71 446 | 9 292 | 15 923 | 5 589 | 49 948 | 17 223 |
+| **mix** | profile from YCSB | 793 003 | 642 924 | 22 837 | 7 264 | 9 589 | 4 230 | 11 304 | 6 765 |
+
+The parts of a transaction, as the mean of the normal mix, both engines with the profile from YCSB:
+
+|Part|instructions|1.0.6|misses for code|1.0.6|misses for data|1.0.6|
+|---|---:|---:|---:|---:|---:|---:|
+| page | 222 922 | 226 697 | 3 526 | 1 604 | 1 338 | 865 |
+| C layer | 156 404 | 46 828 | 4 504 | 620 | 2 299 | 157 |
+| allocator and memory heaps | 103 958 | 94 549 | 1 073 | 910 | 1 132 | 824 |
+| row | 86 675 | 42 200 | 4 447 | 1 031 | 1 409 | 560 |
+| log and mini-transaction | 64 144 | 35 756 | 2 985 | 315 | 603 | 131 |
+| buffer pool and latches | 57 158 | 110 120 | 1 350 | 760 | 945 | 787 |
+| tree and hash index | 29 229 | 20 109 | 1 393 | 674 | 462 | 467 |
+| undo record and transaction | 25 085 | 6 682 | 1 544 | 402 | 474 | 152 |
+| lock | 20 111 | 6 618 | 871 | 180 | 351 | 75 |
+| test program | 12 839 | 13 060 | 760 | 527 | 116 | 69 |
+| dictionary | 8 633 | 39 591 | 200 | 225 | 386 | 143 |
+| space | 3 659 | 714 | 134 | 15 | 41 | 3 |
+| other | 2 187 | 0 | 49 | 0 | 31 | 0 |
+| **all** | 793 003 | 642 924 | 22 837 | 7 264 | 9 589 | 4 230 |
+
+- **The profile** makes this engine 27 % faster and 1.0.6 13 %. So 1.0.6 does 1.62 times as many transactions instead of 1.82 times as many, and most of the gap stays. A profile from TPC-C itself doesn't make the gap smaller.
+- **The instructions** explain the smaller part of the gap. In the mix, a transaction needs 23 % more of them than in 1.0.6, but 62 % more time: 225 instead of 139 microseconds.
+- **The misses** are the larger difference. A transaction misses the cache for code 3.1 times as often, the one for data 2.3 times as often, and takes 1.7 times as many wrong branches. The misses for code are spread over hundreds of
+  functions in all parts, and we have found no single place for them. That they cost most of the additional time is a conclusion from the counts. It wasn't measured with the counters of the processor.
+- **The C layer and the allocator** make up 79 % of the additional instructions, 118 985 of 150 079. This engine calls `malloc` 1 391 times for each transaction of the mix and 1.0.6 464 times. In a new order, about half of the calls
+  come from tuples: one is allocated for each row that is read, and its fields get their memory one by one when the caller sets them. The C layer also has the most additional misses, both for code and for data.
+- **The other parts** add 31 094 instructions together. The buffer pool, the dictionary and the pages take fewer here. The row, the log, the undo record, the lock table and the tree take more.
+- **Delivery and stock level** are only 8 % of the transactions, but 38 % of our instructions. Stock level reads many rows and has the largest difference, 59 % more instructions than in 1.0.6. There the pages cost more as well,
+  1 397 632 instead of 846 861 instructions.
+
+**The C layer is being changed.** These are the numbers before, with the profile from YCSB. Instructions and calls are those of a new order. The numbers after the change will be added here:
+
+|State|transactions per second in the mix|instructions|in the C layer|in the allocator|calls of `malloc`|
+|---|---:|---:|---:|---:|---:|
+| before, e1a04b4a | 4 435 | 773 366 | 149 113 | 123 915 | 1 473 |
+| after | not measured yet | | | | |
+
+**Not measured:** several threads, the work that other threads do for a transaction, and a processor's own way of loading code and data ahead, which `callgrind` doesn't simulate.
+
 ## 2027-01-01 — Purge keeps up with many updates (#901)
 
 **What was measured:** updates of random rows, and the length of the history meanwhile, when purge frees one undo segment at a time, up to 2 or up to 8
