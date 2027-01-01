@@ -150,6 +150,8 @@ pub(super) async fn wait_for_stop<'p, P: BufferPool, L: MtrLogSink>(
 ) -> Result<Got<'p>, DbErr> {
     #[cfg(debug_assertions)]
     crate::ut::ut0latch::may_wait_for(&format!("what a step needs, {stop:?}"));
+    #[cfg(test)]
+    crate::tests::test0event::random_pause().await;
     let env = || env.ok_or(DbErr::Error);
     match stop {
         Stop::Page(id) | Stop::PageInIo(id) => {

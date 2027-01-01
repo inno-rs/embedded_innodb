@@ -21,6 +21,9 @@
 //! probe!(step);
 //! ```
 //!
+//! With `INNODB_STRESS`, the last two also pause at random
+//! (`tests::test0event::random_pause`).
+//!
 //! Outside of tests a probe is nothing at all: its tokens are dropped, so
 //! its arguments are not evaluated and the event types need not exist. In
 //! tests the arguments are evaluated only if the thread has a recorder.
@@ -45,11 +48,13 @@ macro_rules! probe {
         if crate::tests::test0event::is_recording() {
             crate::tests::test0event::stop_if_asked().await;
         }
+        crate::tests::test0event::random_pause().await;
     };
     (step) => {
         if crate::tests::test0event::is_recording() {
             crate::tests::test0event::between_steps().await;
         }
+        crate::tests::test0event::random_pause().await;
     };
     ($event:ident { $($fields:tt)* }) => {
         crate::ut::ut0probe::probe!(locked, $event { $($fields)* });
