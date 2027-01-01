@@ -159,6 +159,34 @@ async fn two_pages_with_one_hint() {
     assert_eq!([by_hint(first), by_hint(other)], [Some(false), Some(true)]);
 }
 
+/// The frames of a pool from 2 MB on are marked for huge pages. Whether the
+/// system has some left is its own matter, so this only looks for the mark.
+#[cfg(all(target_os = "linux", not(miri)))]
+#[test]
+fn frames_ask_for_huge_pages() {
+    use crate::buf::pool::core::FrameArray;
+    let setting = "/sys/kernel/mm/transparent_hugepage/enabled";
+    if !std::path::Path::new(setting).exists() {
+        return; // A kernel without them.
+    }
+    let frames = FrameArray::new(256);
+    let at = frames.frame(0).as_ptr() as usize;
+    assert_eq!(at % (2 << 20), 0);
+    let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+    // The range that begins here, or the one around it.
+    let mut inside = false;
+    let flags = smaps.lines().find(|l| {
+        let range = l.split(' ').next().unwrap().split_once('-');
+        let hex = |s| usize::from_str_radix(s, 16);
+        if let Some((Ok(from), Ok(to))) = range.map(|(a, b)| (hex(a), hex(b)))
+        {
+            inside = (from..to).contains(&at);
+        }
+        inside && l.starts_with("VmFlags:")
+    });
+    assert!(flags.unwrap().split(' ').any(|f| f == "hg"), "{flags:?}");
+}
+
 /// The real redo log plugs in as the WAL hook: pages are written only
 /// after the log is durable up to their newest modification.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

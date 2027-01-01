@@ -11,6 +11,36 @@ count (`buf_fix_count` in 1.0.6), whether it is being read or written, a read/wr
 LSNs, and list links. How `(space, page_no)` leads to the block is the matter of the
 [three pools](../architecture/buf-design.md). 1.0.6 has a hash table for it.
 
+## The memory of the frames
+
+The hash pool and the array pool take all their frames at the start and fill them with zeros. So a pool needs its full size
+in memory from then on, even if the data is small. On Linux, a pool of 2 MB or more asks the system for **huge pages**
+(`madvise` with `MADV_HUGEPAGE`). One of them covers 2 MB instead of 4 KB. The system has 512 times fewer pieces to hand out, and
+the processor finds more addresses without walking through the page tables.
+
+Medians of five starts with about 260 MB of data, all files in memory, on a Threadripper 3970X that had other work at the same time:
+
+|Pool|Start with small pages|Start with huge pages|Memory in use, both|
+|---:|---:|---:|---:|
+| 32 MB | 43 ms | 16 ms | 41 MB |
+| 128 MB | 145 ms | 31 ms | 138 MB |
+| 1 GB | 1 079 ms | 179 ms | 1 041 MB |
+| 8 GB | 8 742 ms | 1 298 ms | 8 268 MB |
+
+- **A start can take long.** One of the five starts with 8 GB took 11.3 s, and the system gave 8 180 of 8 192 MB in huge pages. Most likely it first had to
+  move other memory to make free pieces of 2 MB. This can happen on a machine that has run for a long time.
+- **Without huge pages** the pool works as before, in small pages and without an error. That is so if the kernel has none, if none are
+  free, or if they are switched off (`never` in `/sys/kernel/mm/transparent_hugepage/enabled`). Other systems than Linux aren't asked.
+- **There is no setting** in the engine, because huge pages don't take more memory here, and the system has a switch of its own, for
+  all programs or for a single one (`prctl` with `PR_SET_THP_DISABLE`).
+- **The work itself** hardly changes. Of eight rounds on a quiet machine, a join of two tables with one thread was faster in all, by 8.2 % (6.5 to 9.1 %).
+  Single reads gained 2 to 3 % with 1, 8 and 32 threads, and inserts and copies changed by at most 1.5 % in either direction. So small differences
+  can also come from [the place of the code](../performance/log.md#2026-12-31--how-exact-a-comparison-of-two-programs-is-901). With 8 and 32 threads, the
+  join was over too soon to be measured well.
+- **vmcache** keeps small pages, because it gives back single pages of 16 KB.
+- **InnoDB 1.0.6** has no huge pages by default, and its process had none in our measurements. It doesn't fill its pool at the start: with 1 GB, it
+  started in 0.46 s (two starts) and had 119 MB in use then. It takes the rest of the memory as pages come in.
+
 ## Pins and latches
 
 A **pin** (a *buffer fix* in the code of 1.0.6) keeps the page in its frame, and a **page latch** (S or X) protects its

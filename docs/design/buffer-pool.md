@@ -1434,7 +1434,7 @@ a warning, and the resize still succeeds.
 ### 4.1 Layout
 
 ```
-frames:  [Frame; N]   one 16 KiB-aligned allocation (mmap anon / aligned alloc)
+frames:  [Frame; N]   one 16 KiB-aligned allocation, from 2 MiB on in huge pages (MADV_HUGEPAGE)
 words:   [PageWord; N] CachePadded? no: packed, 8 B each (false sharing measured in 7.3)
 meta:    DescTable[N]  (3.4) + fix: AtomicU32 + lru links
 hash:    [CachePadded<RwLock<HashMap<PageId, BlockId>>>; S]   S = 2^k ≥ 4×ncpu
