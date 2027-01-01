@@ -26,6 +26,7 @@ use crate::{
     dict::dict0crea::FkAction,
     fut::fut0fut::{FilePages, PageLatch},
     innodb::innodb0types::PageId,
+    lock::lock0types::LockMode,
     mtr::mtr0mtr::MtrLogSink,
     srv::PageFormat,
     tests::test0rules::Plant,
@@ -222,6 +223,36 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
     trx.commit().await.unwrap();
     assert_eq!(log.reserved(), 0);
     assert_eq!(rows(&e, "db/t").await.len(), 800 - 5);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A transaction gets its id and its lock on the table before the first change
+/// latches the leaf. Others wait for the leaf, and not for these.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_lock_on_the_table_comes_before_the_leaf() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let srv = e.srv().unwrap();
+    let leaf = leaf_of(&e, 4000).await;
+    for change in BOTH {
+        let trx = begin(&e).await;
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        let old = at(&mut c, 4000).await;
+        assert_eq!(trx.itrx().unwrap().id(), 0);
+        let held = srv.stack.pool.try_get(leaf, LatchMode::Shared).unwrap();
+        assert_eq!(change.try_on(&mut c, &old), None);
+        let id = trx.itrx().unwrap().trx_get_id();
+        assert_ne!(id.0, 0);
+        let locks = srv.lock_sys.trx_locks(id);
+        assert_eq!(locks.len(), 1, "{locks:?}");
+        assert_eq!(locks[0].mode(), LockMode::IX);
+        drop(held);
+        assert_eq!(change.try_on(&mut c, &old), Some(true));
+        assert_eq!(srv.lock_sys.trx_locks(id), locks);
+        drop(c);
+        trx.commit().await.unwrap();
+    }
+    assert_eq!(rows(&e, "db/t").await.len(), 799);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
