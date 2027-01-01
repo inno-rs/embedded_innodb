@@ -33,6 +33,7 @@ use crate::{
         fsp0io::{FspIo, SysAutoExtend},
     },
     fut::fut0fut::{FilePages, waiting},
+    ibuf::ibuf0shuttle_tests::in_a_run_of_its_own,
     innodb::innodb0types::{PageNo, UNIV_PAGE_SIZE},
     mtr::{
         mtr0env::{EnvMtr, PageEnv},
@@ -232,27 +233,22 @@ fn long_keys(index: &IndexDef) -> impl Iterator<Item = u32> {
 const LONG_KEYS: usize = 72;
 
 /// An index with keys of any length, and a tree with three levels.
-fn new_high_tree() -> &'static NewTree {
-    static TREE: OnceLock<NewTree> = OnceLock::new();
-    TREE.get_or_init(|| {
-        let mut io = MemBtr::new();
-        io.spaces.create_space(0, PAGES);
-        let autoextend = SysAutoExtend::default_for(PAGES);
-        io.spaces.set_sys_autoextend(Some(autoextend));
-        let mut index = kv_index_sys(true);
-        index.type_ |= DICT_NORMALIZED;
-        index.fields[0] = FieldDef::encoded(0);
-        block_on(async {
-            create_tree(&mut io, &mut index, true).await;
-            for key in long_keys(&index).take(LONG_KEYS).step_by(2) {
-                insert(&mut io, &index, key, &row(key)).await.unwrap();
-            }
-            let root = io.page(0, index.page).await.unwrap();
-            assert_eq!(page_get_level(root), 2);
-            io.commit().await.unwrap();
-        });
-        (index, pages_of(&io))
-    })
+async fn new_high_tree() -> NewTree {
+    let mut io = MemBtr::new();
+    io.spaces.create_space(0, PAGES);
+    let autoextend = SysAutoExtend::default_for(PAGES);
+    io.spaces.set_sys_autoextend(Some(autoextend));
+    let mut index = kv_index_sys(true);
+    index.type_ |= DICT_NORMALIZED;
+    index.fields[0] = FieldDef::encoded(0);
+    create_tree(&mut io, &mut index, true).await;
+    for key in long_keys(&index).take(LONG_KEYS).step_by(2) {
+        insert(&mut io, &index, key, &row(key)).await.unwrap();
+    }
+    let root = io.page(0, index.page).await.unwrap();
+    assert_eq!(page_get_level(root), 2);
+    io.commit().await.unwrap();
+    (index, pages_of(&io))
 }
 
 std::thread_local! {
@@ -277,9 +273,11 @@ pub(super) fn before_the_records_move() {
 /// their records. Searches pass it in that time, and find all rows.
 #[test]
 fn searches_pass_the_root_during_a_split() {
-    check_n(SCHEDULES / 5, || {
+    // Its splits call `before_the_records_move`, too.
+    let new = in_a_run_of_its_own(new_high_tree);
+    check_n(SCHEDULES / 5, move || {
         block_on(async {
-            let tree = Tree::load(new_high_tree(), 0).await;
+            let tree = Tree::load(new, 0).await;
             let keys: Vec<_> =
                 long_keys(&tree.index).take(LONG_KEYS).collect();
             let keys = Arc::new(keys);
