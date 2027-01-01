@@ -1299,15 +1299,13 @@ impl<'t> Cursor<'t> {
     pub fn try_move(&mut self, dir: CurOp) -> Option<Result<()>> {
         let trx = self.trx?;
         let l = self.live.as_ref()?;
-        if l.pb.search_tuple.n_fields > 0 {
-            return None;
-        }
         if !l.pb.has_row_after(dir) {
             let mode = match dir {
                 CurOp::Prev => RowSrch::L,
                 _ => RowSrch::G,
             };
             self.require_positioned().ok()?;
+            self.empty_search_tuple().ok()?;
             let r = self.try_search(mode, RowMatch::Default, dir)?;
             return Some(r.map(drop));
         }
@@ -1350,8 +1348,10 @@ impl<'t> Cursor<'t> {
     /// Whether everything is in order for [`Self::try_move`], or `None`.
     fn check_move(&self, srv: &Srv, trx: &Trx) -> Option<()> {
         let l = self.live.as_ref()?;
+        // Locked rows are never read ahead.
+        let may_be_ahead = l.pb.select_lock_type == LockMode::None;
         if !trx.is_ready()
-            || !l.are_rows_valid(trx.itrx().ok()?)
+            || may_be_ahead && !l.are_rows_valid(trx.itrx().ok()?)
             || l.is_truncated()
             || srv.is_shut_down()
         {
