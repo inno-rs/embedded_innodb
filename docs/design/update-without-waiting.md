@@ -92,6 +92,10 @@ A search with a lock on its row, and every change, need an intention lock on the
 - They check the state of the transaction, and that the table still exists. Then the transaction gets its id, if it has none.
 - `LockSys::try_lock_table` grants the lock if no lock and no request of another transaction conflicts with it. Otherwise nothing is put in
   the queue, and the ordinary way does that. So nobody overtakes a transaction that already waits.
+- A transaction asks for this lock several times: for the cursor, for the search, and for the first change. So it remembers the granted
+  locks on up to four tables (`TableLocks`), and needs the mutex of the lock table only the first time. Only the lock table writes this, with
+  its mutex, where it grants, hands over or removes a lock on a table. A lock that isn't noted there is looked up as before, so a
+  missing one only costs time. In the tests, each answer is compared with the lock table.
 - Afterwards they check the table once more. Between the first check and the lock, somebody can have dropped or truncated it. A lock that is
   left on the old number of the table does no harm, and the ordinary way leaves it as well.
 

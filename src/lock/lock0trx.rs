@@ -14,7 +14,12 @@
 
 use std::sync::Arc;
 
-use crate::{innodb::innodb0types::TrxId, trx::trx0trx::Trx};
+use crate::{
+    innodb::innodb0types::TrxId,
+    lock::lock0types::LockMode,
+    trx::trx0trx::Trx,
+    ut::ut0sync::{AtomicU64, Ordering},
+};
 
 /// Transaction isolation level, as far as locking cares
 /// (`trx->isolation_level`).
@@ -29,6 +34,91 @@ pub enum IsolationLevel {
     RepeatableRead,
     /// `TRX_ISO_SERIALIZABLE`
     Serializable,
+}
+
+/// The granted locks on tables that a transaction knows it has, so it doesn't
+/// need the mutex of the lock system to ask for one again. Only the lock system
+/// writes it, with its mutex, when it grants or removes the lock. So a lock is
+/// never here before it is granted, or after it is gone. It can be missing: then
+/// the transaction has to ask.
+#[derive(Debug, Default)]
+pub struct TableLocks([AtomicU64; 4]);
+
+/// The bits of the modes in an entry. The id of the table is above them.
+const MODE_BITS: u32 = 5;
+
+impl TableLocks {
+    fn of(&self, table_id: u64) -> Option<&AtomicU64> {
+        self.0.iter().find(|e| {
+            let e = e.load(Ordering::Acquire);
+            e != 0 && e >> MODE_BITS == table_id
+        })
+    }
+
+    /// Whether it has a lock on the table that is at least as strong as `mode`.
+    pub(crate) fn has(&self, table_id: u64, mode: LockMode) -> bool {
+        use LockMode::{AutoInc, IS, IX, S, X};
+        // One read for the table and the modes: they belong together.
+        self.0.iter().any(|e| {
+            let e = e.load(Ordering::Acquire);
+            e >> MODE_BITS == table_id
+                && [IX, X, IS, S, AutoInc]
+                    .iter()
+                    .any(|m| e & bit(*m) != 0 && m.stronger_or_eq(mode))
+        })
+    }
+
+    /// `mode` has been granted. If there is no room, it isn't remembered, and
+    /// neither is `LOCK_NONE`, which 1.0.6 lets a client ask for.
+    pub(super) fn add(&self, table_id: u64, mode: LockMode) {
+        let fits = table_id < 1 << (u64::BITS - MODE_BITS);
+        if !fits || mode == LockMode::None {
+            return;
+        }
+        let free = || self.0.iter().find(|e| e.load(Ordering::Acquire) == 0);
+        if let Some(e) = self.of(table_id).or_else(free) {
+            let modes = e.load(Ordering::Acquire) | bit(mode);
+            e.store(table_id << MODE_BITS | modes, Ordering::Release);
+        }
+    }
+
+    /// A lock in `mode` is removed.
+    pub(super) fn remove(&self, table_id: u64, mode: LockMode) {
+        if mode != LockMode::None
+            && let Some(e) = self.of(table_id)
+        {
+            let left = e.load(Ordering::Acquire) & !bit(mode);
+            let has_any = left & ((1 << MODE_BITS) - 1) != 0;
+            e.store(if has_any { left } else { 0 }, Ordering::Release);
+        }
+    }
+
+    /// An error if it has a lock for which `is_granted` is false.
+    pub(super) fn check(
+        &self,
+        is_granted: impl Fn(u64, LockMode) -> bool,
+    ) -> Result<(), String> {
+        for e in self.0.iter().map(|e| e.load(Ordering::Acquire)) {
+            for mode in (0..MODE_BITS).map(LockMode::from_type_mode) {
+                let table = e >> MODE_BITS;
+                if e & bit(mode) != 0 && !is_granted(table, mode) {
+                    return Err(format!("no {mode} lock on table {table}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// All locks are removed.
+    pub(super) fn clear(&self) {
+        for e in &self.0 {
+            e.store(0, Ordering::Release);
+        }
+    }
+}
+
+fn bit(mode: LockMode) -> u64 {
+    1 << mode as u64
 }
 
 /// The transaction interface of the lock system.
@@ -67,6 +157,11 @@ pub trait LockTrx: Send + Sync + 'static {
     fn has_ended(&self) -> bool {
         false
     }
+
+    /// Where the lock system notes the granted locks on tables.
+    fn table_locks(&self) -> Option<&TableLocks> {
+        None
+    }
 }
 
 /// Shared handle on a transaction, as stored by the lock system.
@@ -87,5 +182,9 @@ impl LockTrx for Trx {
 
     fn has_ended(&self) -> bool {
         Trx::has_ended(self)
+    }
+
+    fn table_locks(&self) -> Option<&TableLocks> {
+        Some(&self.table_locks)
     }
 }

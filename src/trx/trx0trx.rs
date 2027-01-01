@@ -54,7 +54,10 @@ use crate::{
         fut0lst::{FilAddr, flst_get_first},
     },
     innodb::innodb0types::{DbErr, Lsn, SpaceId, TrxId},
-    lock::{lock0trx::IsolationLevel, lock0types::LockId},
+    lock::{
+        lock0trx::{IsolationLevel, TableLocks},
+        lock0types::LockId,
+    },
     mtr::{mtr0env::EnvMtr, mtr0mtr::Mtr, mtr0stop::Stop},
     row::row0rea::OwnPages,
     trx::{
@@ -276,6 +279,8 @@ pub struct Trx {
     /// It has committed or rolled back, and has not started again: it gets no
     /// locks. Set before its locks are released.
     has_ended: AtomicBool,
+    /// See [`TableLocks`].
+    pub(crate) table_locks: TableLocks,
     /// Mirror of `undo_no` for [`LockTrx::undo_no`].
     undo_no: AtomicU64,
     /// See [`Trx::n_undone`].
@@ -358,6 +363,7 @@ impl Trx {
             sys,
             id: AtomicU64::new(0),
             has_ended: AtomicBool::new(false),
+            table_locks: TableLocks::default(),
             undo_no: AtomicU64::new(0),
             n_undone: AtomicU64::new(0),
             n_starts: AtomicU64::new(0),
