@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Where threads meet | InnoDB, page by page</title>
+<meta name="description" content="Eight threads change eight different tables and still wait for each other. Where they meet, what we did about it, and why more threads can get less done than fewer.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Where threads meet</h1>
+<p class="lead">Eight threads change eight different tables. They share no row and no page of a table, so each should be as fast as if it were alone. Together they did only a third more than one of them. This page looks for the places where they meet.</p>
+
+<p><a href="waiting.html">Spin or sleep</a> was about how a thread should wait. Here the question is for what, and whether it has to wait at all.</p>
+
+<h2 id="own-tables">Eight threads that share nothing</h2>
+<p>Each thread updates rows of its own table, one row in each transaction. Updates per second:</p>
+<div class="table"><table>
+<thead><tr><th>Threads</th><th>this engine</th><th>1.0.6</th></tr></thead>
+<tbody>
+<tr><th>1</th><td>83,767</td><td>134,350</td></tr>
+<tr><th>2</th><td>90,278</td><td>135,625</td></tr>
+<tr><th>4</th><td>114,104</td><td>100,642</td></tr>
+<tr><th>8</th><td>112,931</td><td>72,395</td></tr>
+</tbody></table></div>
+<p>The original even gets slower: eight of its threads do about half as much as one. Ours gained a third with four threads, and nothing more with eight. This was before the next two changes to the lock table. The machine also did other work, so look at the order of the numbers and not at their exact size.</p>
+<p>Then we counted where an update waits when eight threads are at work:</p>
+<div class="table"><table>
+<thead><tr><th>An update waits for</th><th>Microseconds</th></tr></thead>
+<tbody>
+<tr><th>The mutex of the lock table</th><td>24.5</td></tr>
+<tr><th>The mutex of the list of transactions</th><td>8.1</td></tr>
+<tr><th>The log</th><td>2.5</td></tr>
+<tr><th>The first page of the system tablespace</th><td>2.3</td></tr>
+</tbody></table></div>
+<p>None of these belongs to a table. They belong to the whole engine, and every transaction has to go there, whatever it changes. A mutex lets one thread in at a time.</p>
+
+<h2>More threads, the same door</h2>
+<p>In the figure, each thread has a table of its own, and between its work there it goes to the three places that all of them share. Start with one thread and then take more. Afterwards, let them remember their lock on the table.</p>
+<figure id="doors"></figure>
+<p>A waiting thread isn't the only loss. Look at how long a visit takes. If the thread was the last one at that place, it needs one tick, and otherwise three. So a visit gets longer as soon as there is a second thread, even if nobody has to wait.</p>
+<p>The reason is the memory of the processor. Each core keeps the pieces of memory that it has just used close to it, in <strong>cache lines</strong> of 64 bytes. If another core has changed such a piece, it must be fetched from there first. In the engine, the first look at a table in the memory of the locks took about 50 nanoseconds with one thread, and 270 or more with eight. The same work under the mutex took about six times as long.</p>
+<p>The figure uses made-up times, and nobody sleeps in it. It shows who waits, and not how fast the engine is.</p>
+
+<h2 id="lock-table">The lock table</h2>
+<p>All <a href="locks.html">locks</a>, on rows and on tables, are in one place with one mutex. A short transaction went there seven times, and four of these visits only asked for the lock on the table: for the cursor, for its mode, for the search and for the change. It had that lock since the first visit.</p>
+<p><strong>So a transaction remembers its locks on tables</strong>, and the next time it asks itself first:</p>
+<pre><code class="language-rust">fn lock_table(&amp;self, trx: &amp;Trx, table_id: u64, mode: LockMode) -&gt; LockStatus {
+    // What the transaction has noted. Needs no mutex.
+    if trx.table_locks().has(table_id, mode) {
+        return LockStatus::Granted;
+    }
+    self.state.lock().lock_table(trx, table_id, mode)
+}</code></pre>
+<p>The code is shortened. The note must never say too much, or two transactions could believe that they have the same table. So only the lock table writes it, under its mutex, when it grants a lock and when it takes one back. If something is missing in the note, the transaction asks as before, and only loses time.</p>
+<div class="table"><table>
+<thead><tr><th>Changes per second</th><th>Threads</th><th>asks each time</th><th>remembers</th></tr></thead>
+<tbody>
+<tr><th>Updates</th><td>1</td><td>85,722</td><td>87,643</td></tr>
+<tr><th></th><td>4</td><td>204,871</td><td>218,798</td></tr>
+<tr><th></th><td>8</td><td>139,258</td><td>175,909</td></tr>
+<tr><th>Deletes</th><td>1</td><td>96,057</td><td>95,817</td></tr>
+<tr><th></th><td>4</td><td>149,000</td><td>179,624</td></tr>
+<tr><th></th><td>8</td><td>132,563</td><td>163,564</td></tr>
+</tbody></table></div>
+<p>Each number is the mean of six programs that differ only in the order of their functions in memory, with one run each, on 1 January 2027 on a quiet machine. That order alone can change a result by up to 5%, so the lines with one thread say nothing. With eight threads it is about a quarter more. Still, eight threads do less than four.</p>
+
+<h3 id="shorter">Shorter visits</h3>
+<p>Four visits are left, so a thread should at least leave sooner. We counted what it does there, and most of it was waiting for cache lines from other cores. Three things help:</p>
+<ul>
+<li><strong>Cache lines of its own.</strong> The table began in the same cache line as its mutex. Every thread that waits reads the mutex again and again, and so it kept taking that line away from the one that was working. Now they are apart.</li>
+<li><strong>Look up less.</strong> At the end, a transaction gives back all of its locks. It used to look itself up in the table again for each of them. Now it does that once.</li>
+<li><strong>Tidy up outside.</strong> Memory that is no longer needed is freed after the mutex has been given back.</li>
+</ul>
+<p>In a build that counts, for one update with eight threads, in microseconds:</p>
+<div class="table"><table>
+<thead><tr><th></th><th>has the mutex</th><th>waits for it</th></tr></thead>
+<tbody>
+<tr><th>Before</th><td>5.7</td><td>14.0</td></tr>
+<tr><th>Only with cache lines of its own</th><td>4.3</td><td>10.0</td></tr>
+<tr><th>With all changes</th><td>3.5</td><td>7.7</td></tr>
+</tbody></table></div>
+<p>With that, eight threads do 189,261 instead of 174,430 updates a second, which is 8.5% more, and 177,370 instead of 164,720 deletes, which is 7.7% more. These were measured like those in the table before.</p>
+
+<h3>Why not many mutexes?</h3>
+<p>The locks could be split into parts, each with a mutex of its own, and threads with different tables would hardly meet. But a lock that has to wait can close a circle, and the <a href="locks.html">search for a deadlock</a> follows the locks from one transaction to the next. It would need all parts at once. For now the engine keeps the one mutex and goes there less often.</p>
+
+<h2 id="transactions">The list of transactions</h2>
+<p>A transaction that changes something gets a number and a place in the list of those that are active. A reader needs this list to know <a href="versions.html">which versions it may see</a>. So it has a mutex, too, and a short transaction goes there four times. After a transaction remembered its table locks, an update with eight threads waited 9.6 microseconds for it, and 12.5 for the lock table, both counted on a busy machine.</p>
+<p>Transactions that only read don't go there any more, as <a href="readers.html">Readers without a shared lock</a> tells. For those that write, we tried two things and kept neither:</p>
+<ul>
+<li><strong>One view for several transactions.</strong> It gained 3% with 64 threads, nothing clear with 32, and with 8 threads it cost 3 to 9%.</li>
+<li><strong>One visit less.</strong> The only one that could go opens the view at the moment when a cursor gets its transaction. 1.0.6 does it then, too, and a program can tell the difference.</li>
+</ul>
+
+<h2 id="log">The log</h2>
+<p>Each change is added to the end of one log. When many threads only insert rows, this is where they meet: more than nine out of ten sleeps were for its mutex. The mutex is still the same one, but the threads wait for it in a better way now. With 32 threads that nearly doubled the inserts. The whole story is in <a href="waiting.html">Spin or sleep</a>.</p>
+
+<h2 id="leaf">The popular leaf</h2>
+<p>So far, the threads had nothing to do with each other. Now let all of them use one table, in which a few rows are much more popular than the rest. Many threads want the same leaf, and who changes a row needs the <a href="latches.html">latch</a> of its leaf alone.</p>
+<p>That can't be avoided, but it matters how long a thread keeps the leaf. We counted this with half reads and half updates. All times are in microseconds, and as the counting itself takes time, only their shares mean something:</p>
+<div class="table"><table>
+<thead><tr><th>Threads</th><th>a writer keeps the leaf for</th><th>of it, the lock table</th><th>the list of transactions</th><th>the log</th></tr></thead>
+<tbody>
+<tr><th>8</th><td>17.3</td><td>2.3</td><td>0.6</td><td>2.0</td></tr>
+<tr><th>16</th><td>19.3</td><td>4.3</td><td>1.6</td><td>1.3</td></tr>
+<tr><th>32</th><td>28.5</td><td>9.0</td><td>3.7</td><td>1.3</td></tr>
+</tbody></table></div>
+<p>The work on the row is the same in each line. But with more threads, the writer itself has to wait at the other doors, and it has the leaf in its hands all the while. So <strong>one queue makes the other one longer</strong>. Go through it step by step:</p>
+<figure id="leaf-held"></figure>
+
+<h3>The search that took most of it</h3>
+<p>A lock that has to wait started a search for a deadlock. The search looks at everybody who waits for the row: 3.6 transactions on average with 8 threads, 13 with 16 and 28 with 32. With 32 threads, it took 94% of the time for which the thread had the lock table, and nobody else could lock anything meanwhile.</p>
+<p>In this work no search could ever find anything. A circle needs somebody who waits for the one that asks, and nobody waits for a transaction that has no row yet. Now the engine looks for that first, and no search was needed any more.</p>
+
+<h3 id="order">First the leaf, or first the lock on the table?</h3>
+<p>The first change of a transaction also needs its number and its lock on the table. Both are behind a door that is often busy. Get them before the leaf, and the leaf is free for others meanwhile. We did that, and measured it together with the change above, in operations per second:</p>
+<div class="table"><table>
+<thead><tr><th>Threads</th><th>before both</th><th>always before the leaf</th><th>only if the leaf is busy</th></tr></thead>
+<tbody>
+<tr><th>8</th><td>323,499</td><td>309,404</td><td>323,851</td></tr>
+<tr><th>32</th><td>161,149</td><td>190,984</td><td>194,955</td></tr>
+</tbody></table></div>
+<p>With 32 threads, it was a clear gain. With 8 it was a loss, because a transaction now had its number for longer. Until it ends, others have to ask the list of transactions about the rows that it has changed. So the engine looks at the leaf first. If it is free, it takes it, and gets the rest quickly. If it is busy, the thread has to wait anyway, and uses that time to get its number and its lock.</p>
+<p>These are means over programs with six different orders of their functions, measured on a quiet machine on 1 January 2027, with the log not written at each commit.</p>
+
+<h2 id="index">The latch of a whole index</h2>
+<p>There is one more door, and nearly every operation goes through it: the latch of the index. Searches, inserts and updates have it shared, so they don't keep each other out. Only who changes the shape of the tree wants it alone, and then everybody has to wait, whichever row they want. There are two reasons for that:</p>
+<ul>
+<li><strong>A page is split.</strong> The old way needs the whole index for it. In the prefix format, a page is split <a href="blink.html">in steps that let others pass</a>, and most merges work that way, too.</li>
+<li><strong>Two pages are merged.</strong> When a page is less than half full after a delete, its rows could move to the page beside it. Mostly there is no room for them. 1.0.6 finds that out only when it has the whole index. This engine looks first, while it has only the leaf, and then often has nothing more to do.</li>
+</ul>
+<p>In the work with popular rows above, nobody wanted an index alone. It matters when rows are added and deleted, and there we found a strange case. The benchmark TPC-C has a table of new orders. It is a queue: orders are added at one end and deleted at the other, often on the same page. A delete merged two pages, and the merged page was full. The next insert had to split it, the next delete merged the halves again, and each time everybody had to wait.</p>
+<p><strong>So a merged leaf has to keep an eighth of its room free</strong>, or the two aren't merged. In 1.0.6 it may be full. For this table, with 8 threads:</p>
+<div class="table"><table>
+<thead><tr><th></th><th>may be full</th><th>an eighth stays free</th></tr></thead>
+<tbody>
+<tr><th>Merges</th><td>1,235</td><td>37</td></tr>
+<tr><th>Splits</th><td>1,300</td><td>121</td></tr>
+<tr><th>Splits of a page that had been merged</th><td>1,179</td><td>0</td></tr>
+<tr><th>Waits for the shared latch of the index</th><td>4,191</td><td>97</td></tr>
+</tbody></table></div>
+<p>These are medians of three runs of four seconds, after a second of warm-up, on a machine that others used too. On a quiet machine, 8 threads did 15,715 instead of 14,457 transactions of TPC-C a second, which is 9% more. With 32 threads there was no difference. The price is space, because after many deletes more pages are left. <a href="architecture/btr.html">The reference</a> has the numbers for that.</p>
+
+<h2 id="slower">Why more threads can be slower</h2>
+<p>One would expect that more threads at least do no harm. If a door is busy all the time, the next thread should only make the queue longer. But it also makes the work of the others longer, in four ways:</p>
+<ul>
+<li><strong>A visit takes longer</strong>, because the memory behind the door was last changed by another core.</li>
+<li><strong>A wait inside a wait.</strong> Who stands in one queue often holds something that others want.</li>
+<li><strong>Sleeping and waking.</strong> If the wait is too long to spin, two calls into the system come on top, and the door may be free meanwhile.</li>
+<li><strong>More questions.</strong> With more transactions at the same time, more of them want the same row, and there is more to look at when somebody asks who has it.</li>
+</ul>
+<p>That is why the order of the repairs matters. We made the <a href="log-writer.html#short">short writes of the log</a> faster, for commits that write the log but don't ask for a sync. At first, that brought 113% more operations with popular rows and 8 threads, and with 32 threads 15.5% <em>fewer</em>: the threads no longer slept at the log, and all arrived at the popular leaf. So we left it out. When the visits to the lock table had become shorter, we measured again, on a quiet machine on 1 January 2027. Now it was 127% more with 8 threads, and with 32 threads we saw no difference, although a few percent could hide in the spread of the runs. Only then did the change go in.</p>
+
+<h2 id="final">And the original?</h2>
+<p>InnoDB 1.0.6 has the same places, but fewer doors. One mutex, called the kernel mutex, protects the locks and the list of transactions together. Half reads and half updates with popular rows, in operations per second:</p>
+<div class="table"><table>
+<thead><tr><th>Threads</th><th>this engine</th><th>1.0.6</th></tr></thead>
+<tbody>
+<tr><th>8</th><td>299,910</td><td>130,654</td></tr>
+<tr><th>16</th><td>206,980</td><td>99,383</td></tr>
+<tr><th>32</th><td>161,220</td><td>64,080</td></tr>
+</tbody></table></div>
+<p>Both lose about half from 8 to 32 threads. This engine has more than twice as much left in each line, but it hasn't solved the problem. The measurement is from 31 December 2026, with the log not written at each commit, and doesn't have the changes to the lock table and to the order of leaf and lock yet.</p>
+<!-- The final measurement of #1026, step 7, goes here: 1 to 64 threads, both engines, YCSB A with popular and with equal keys, ib_perf1, and threads with tables of their own. -->
+<p><strong>Still missing here:</strong> the measurement with all changes, from 1 to 64 threads, with both engines side by side. It follows when the last of them is in the engine.</p>
+
+<h2>What we take from it</h2>
+<ul>
+<li><strong>Different rows aren't enough.</strong> Look for what belongs to the whole engine.</li>
+<li><strong>The best visit is the one that isn't made.</strong> Remember what you already have.</li>
+<li><strong>Never queue with something in your hands</strong> that others want, if you can help it.</li>
+<li><strong>Measure with few threads, too.</strong> What helps 32 of them can cost 8 something.</li>
+<li><strong>Measure the whole again after each repair.</strong> Behind every queue there is another one.</li>
+</ul>
+
+<p>One of these places can be left out altogether, if you don't need your data after a crash: <a href="no-log.html">Without a redo log</a>.</p>
+
+<p class="more">The lock table is <code>LockSys</code> in <a href="https://github.com/inno-rs/inno-rs/blob/main/src/lock/lock0lock.rs"><code>src/lock/lock0lock.rs</code></a>, what a transaction remembers is <code>TableLocks</code> in <code>src/lock/lock0trx.rs</code>, and the change of a row is <code>row_try_change</code> in <code>src/row/row0updn.rs</code>. The numbers are from <a href="https://github.com/inno-rs/inno-rs/issues/1026">issue #1026</a>. The reference has the rules for <a href="concepts/locking.html">locks</a> and a page about <a href="architecture/row-trx-lock.html">row, trx, lock</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/where-threads-meet.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

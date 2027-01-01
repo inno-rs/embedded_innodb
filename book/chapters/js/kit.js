@@ -543,3 +543,16 @@ function story(id, { steps, draw, hold = 3400, dur = 900, ...opts }) {
   go(0, 0);   // there from the start, before anyone scrolls to it
   return f;
 }
+
+/** Lets a figure have a second layout for narrow screens. */
+function fits(f, wide, slim, redraw) {
+  f.fig.classList.add("fits");
+  let narrow = false;
+  new ResizeObserver(() => {
+    const is = f.fig.clientWidth < 600;
+    if (is === narrow) return;
+    narrow = is;
+    f.stage.svg.setAttribute("viewBox", `0 0 ${(is ? slim : wide).join(" ")}`);
+    redraw(is);
+  }).observe(f.fig);
+}
