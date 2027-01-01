@@ -30,13 +30,13 @@ use std::{
     cell::Cell,
     future::Future,
     pin::Pin,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, OnceLock, atomic::Ordering},
     task::{Context, Poll, Waker},
 };
 
 use super::{
-    ColAttr, ColType, DbErr, Engine, Error, LckMode, MatchMode, Result,
-    SrchMode, TableId, TableSchema, Trx, Tuple, TupleKind,
+    ColAttr, ColMeta, ColType, DbErr, Engine, Error, LckMode, MatchMode,
+    Result, SrchMode, TableId, TableSchema, Trx, Tuple, TupleKind,
     api0ddl::{Lookup, check_is_there, enter_dict, is_hidden, open_cached},
     api0eng::{EngineInner, TableMeta, not_yet},
     api0trx::lock_mode,
@@ -267,6 +267,12 @@ pub struct Cursor<'t> {
     locked_by: Option<u64>,
     /// `None` for a detached cursor (no storage).
     pub(crate) live: Option<Live>,
+    /// The columns of the rows and of the keys of the clustered index, which
+    /// the tuples of this cursor share. The cursors of a table don't share
+    /// them: their threads would wait for each other at the counter of the
+    /// `Arc` whenever one of them makes or deletes a tuple.
+    pub(crate) row_cols: OnceLock<Arc<[ColMeta]>>,
+    pub(crate) key_cols: OnceLock<Arc<[ColMeta]>>,
 }
 
 impl Cursor<'static> {
@@ -333,6 +339,8 @@ impl<'t> Cursor<'t> {
             past: trx.is_some_and(|t| t.as_of_lsn().is_some()),
             locked_by: None,
             live: None,
+            row_cols: OnceLock::new(),
+            key_cols: OnceLock::new(),
         }
     }
 
@@ -1765,31 +1773,36 @@ impl<'t> Cursor<'t> {
         &self,
         kind: TupleKind,
         index: usize,
-        fields: Vec<usize>,
+        cols: Arc<[ColMeta]>,
         n_user: usize,
     ) -> Tuple {
-        let meta: Arc<[_]> =
-            fields.iter().map(|f| self.table.field_meta(*f)).collect();
         let index = &self.table.indexes[index];
         let (id, first) = (index.id, index.first_id);
-        Tuple::new(kind, id, first, index.clustered, meta, n_user)
+        Tuple::new(kind, id, first, index.clustered, cols, n_user)
+    }
+
+    /// The description of these columns.
+    fn cols(&self, fields: impl Iterator<Item = usize>) -> Arc<[ColMeta]> {
+        fields.map(|f| self.table.field_meta(f)).collect()
     }
 
     /// `ib_clust_read_tuple_create`: every column of the table, user
     /// columns first, then `DB_ROW_ID`, `DB_TRX_ID`, `DB_ROLL_PTR`.
     pub fn clust_read_tuple_create(&self) -> Tuple {
         let n_user = self.table.n_user_cols();
-        let fields = (0..n_user + super::IB_N_SYS_COLS).collect();
-        self.tuple(TupleKind::Row, 0, fields, n_user)
+        let n = n_user + super::IB_N_SYS_COLS;
+        let cols = self.row_cols.get_or_init(|| self.cols(0..n));
+        self.tuple(TupleKind::Row, 0, cols.clone(), n_user)
     }
 
     /// `ib_clust_search_tuple_create`: the user-defined ordering fields of
     /// the clustered index (`DB_ROW_ID` for a generated one, which has
     /// no user-defined field: `ib_tuple_get_n_user_cols` is then 0).
     pub fn clust_search_tuple_create(&self) -> Tuple {
-        let fields = self.table.indexes[0].key_fields.clone();
+        let fields = self.table.indexes[0].key_fields.iter().copied();
+        let cols = self.key_cols.get_or_init(|| self.cols(fields));
         let n = self.n_user_ordering(0);
-        self.tuple(TupleKind::Key, 0, fields, n)
+        self.tuple(TupleKind::Key, 0, cols.clone(), n)
     }
 
     /// `dict_index_get_n_ordering_defined_by_user` of index `index`.
@@ -1816,7 +1829,7 @@ impl<'t> Cursor<'t> {
         self.tuple(
             TupleKind::Row,
             self.index,
-            (0..n).collect(),
+            self.cols(0..n),
             self.table.n_user_cols(),
         )
     }
@@ -1826,8 +1839,9 @@ impl<'t> Cursor<'t> {
     /// ones.
     pub fn sec_search_tuple_create(&self) -> Tuple {
         let fields = self.table.unique_fields(self.index);
+        let cols = self.cols(fields.into_iter());
         let n_user = self.n_user_ordering(self.index);
-        self.tuple(TupleKind::Key, self.index, fields, n_user)
+        self.tuple(TupleKind::Key, self.index, cols, n_user)
     }
 
     /// `ib_tuple_get_cluster_key`: a clustered search tuple holding a copy

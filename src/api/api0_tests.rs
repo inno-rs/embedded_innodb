@@ -668,6 +668,33 @@ fn test_table() -> Arc<TableMeta> {
     Arc::new(TableMeta::new(TableId(5), s))
 }
 
+/// The tuples of a cursor share the description of their columns, and those of
+/// another cursor have their own. A tuple still has it when the cursor and the
+/// table are gone, as in a C program that closes its cursor first.
+#[test]
+fn the_tuples_of_a_cursor_share_their_columns() {
+    let table = test_table();
+    let open = || Cursor::new(test_engine(), None, table.clone(), 0);
+    let (cur, other) = (open(), open());
+    let mut all = Vec::new();
+    for _ in 0..3 {
+        all.push(cur.clust_read_tuple_create());
+        all.push(cur.clust_search_tuple_create());
+    }
+    let _more =
+        [other.clust_read_tuple_create(), other.clust_search_tuple_create()];
+    for cols in [&cur.row_cols, &cur.key_cols] {
+        // The cursor and three tuples.
+        assert_eq!(Arc::strong_count(cols.get().unwrap()), 4);
+    }
+    drop((cur, other, table));
+    for t in &mut all {
+        t.col_set_value(1, Some(b"b")).unwrap();
+        assert_eq!(t.col_get_value(1).unwrap(), Some(&b"b"[..]));
+        assert_eq!(t.col_get_meta(1).unwrap().col_type, ColType::Varchar);
+    }
+}
+
 #[tokio::test]
 async fn cursor_tuple_constructors() {
     let engine = test_engine();
