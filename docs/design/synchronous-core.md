@@ -104,7 +104,8 @@ and a table loaded, before a step begins.
    transaction's undo logs (`StepMutex`). The latches of pages and indexes are only tried, and a step that doesn't get
    one stops.
 7. What is written to the files and the log stays the same, except where the borders of mini-transactions moved.
-8. A waiting writer stops new readers of a page, but **a reader that has waited for the shared latch of a page may pass
+8. A waiting writer stops new readers of a page, as soon as it was woken in vain or has waited for 0.5 ms
+   ([D18](buffer-pool.md)). Then **a reader that has waited for the shared latch of a page may still pass
    it once**, at its next attempt on this page. The wait gives the latch back, so the reader would otherwise lose the
    turn that it has waited for: on a page that is changed all the time, the next writer already waits, and the reader
    starts again and again. A page that is latched exclusively still stops it. The writer doesn't starve, because the

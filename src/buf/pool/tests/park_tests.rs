@@ -63,23 +63,25 @@ fn uncontended_is_immediate() {
     assert_quiescent(&core);
 }
 
+/// A writer that sleeps keeps no reader out. But once it was woken in vain, new
+/// readers wait behind it (D18).
 #[test]
-fn writer_priority_blocks_new_readers() {
+fn a_writer_woken_in_vain_stops_new_readers() {
     let core = resident_core(1);
     let mut s1 = pin!(core.latch(0, S));
     assert!(poll_once(s1.as_mut()).is_ready());
-    // X waits for the S holder and sets XW.
     let mut x = pin!(core.latch(0, X));
     assert!(poll_once(x.as_mut()).is_pending());
     let w = core.word(0).load();
-    assert!(w.waiters() && w.x_waiting());
-    // A new S must queue behind the X waiter (D18).
+    assert!(w.waiters() && !w.x_waiting());
+    // The holder leaves, and another reader comes before the writer runs.
+    core.release(0, S);
+    assert_eq!(core.word(0).try_lock_s(), TryLock::Acquired);
+    assert!(poll_once(x.as_mut()).is_pending());
+    assert!(core.word(0).load().x_waiting());
     let mut s2 = pin!(core.latch(0, S));
     assert!(poll_once(s2.as_mut()).is_pending());
-    assert_eq!(
-        core.word(0).try_lock_s(),
-        crate::buf::pool::word::TryLock::Busy
-    );
+    assert_eq!(core.word(0).try_lock_s(), TryLock::Busy);
     // Releasing the S holder hands the latch to X.
     core.release(0, S);
     assert_eq!(poll_once(x.as_mut()), Poll::Ready(Ok(())));
@@ -87,6 +89,25 @@ fn writer_priority_blocks_new_readers() {
     core.release(0, X);
     assert_eq!(poll_once(s2.as_mut()), Poll::Ready(Ok(())));
     core.release(0, S);
+    assert_quiescent(&core);
+}
+
+/// Readers follow each other without a gap, so the writer is never woken. After
+/// a while it keeps new ones out all the same.
+#[test]
+fn a_writer_that_has_waited_for_long_stops_new_readers() {
+    let core = resident_core(1);
+    assert_eq!(core.word(0).try_lock_s(), TryLock::Acquired);
+    let mut x = pin!(core.latch(0, X));
+    assert!(poll_once(x.as_mut()).is_pending());
+    assert_eq!(core.word(0).try_lock_s(), TryLock::Acquired);
+    std::thread::sleep(Duration::from_millis(1));
+    core.release(0, S);
+    assert!(core.word(0).load().x_waiting());
+    assert_eq!(core.word(0).try_lock_s(), TryLock::Busy);
+    core.release(0, S);
+    assert_eq!(poll_once(x.as_mut()), Poll::Ready(Ok(())));
+    core.release(0, X);
     assert_quiescent(&core);
 }
 
@@ -99,8 +120,10 @@ fn s_waiters_queued_before_x_are_granted() {
     assert!(poll_once(s.as_mut()).is_pending());
     let mut x2 = pin!(core.latch(0, X));
     assert!(poll_once(x2.as_mut()).is_pending());
+    std::thread::sleep(Duration::from_millis(1));
     core.release(0, X);
     // S was first in the queue: granted although XW is set.
+    assert!(core.word(0).load().x_waiting());
     assert_eq!(poll_once(s.as_mut()), Poll::Ready(Ok(())));
     assert!(poll_once(x2.as_mut()).is_pending());
     core.release(0, S);
@@ -116,6 +139,10 @@ fn cancel_parked_waiter_clears_bits() {
     assert!(poll_once(s.as_mut()).is_ready());
     {
         let mut x = pin!(core.latch(0, X));
+        assert!(poll_once(x.as_mut()).is_pending());
+        // Woken in vain.
+        core.release(0, S);
+        assert_eq!(core.word(0).try_lock_s(), TryLock::Acquired);
         assert!(poll_once(x.as_mut()).is_pending());
         assert!(core.word(0).load().x_waiting());
     } // dropped while parked

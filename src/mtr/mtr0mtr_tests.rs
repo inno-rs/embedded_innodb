@@ -740,6 +740,8 @@ async fn a_reader_that_has_waited_passes_a_writer() {
         assert!(poll_once(wait.as_mut()).is_pending());
         let mut second = pin!(p.get(pid(3), x, GetMode::Always));
         assert!(poll_once(second.as_mut()).is_pending());
+        // So long that the second writer keeps new readers out.
+        std::thread::sleep(Duration::from_millis(1));
         drop(first);
         assert!(matches!(poll_once(wait.as_mut()), Poll::Ready(Ok(()))));
         drop(wait);

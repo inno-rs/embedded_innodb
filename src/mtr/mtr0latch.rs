@@ -9,6 +9,7 @@
 //! The word and the place to wait are those of the page latches
 //! ([`PageWord`], [`ParkingLot`]). A new reader waits behind a waiting writer,
 //! as in InnoDB's `rw_lock_t`, and a waiter that is dropped wakes the next one.
+//! With a page, it only does so after a while ([`ParkingLot::writers_first`]).
 
 use std::{
     fmt,
@@ -69,7 +70,11 @@ impl Default for IndexLatches {
             map: Default::default(),
             // The address of a latch says which bucket it has, and a Shuttle
             // test must not depend on that.
-            lot: ParkingLot::new(if cfg!(innodb_shuttle) { 1 } else { 16 }),
+            lot: ParkingLot::writers_first(if cfg!(innodb_shuttle) {
+                1
+            } else {
+                16
+            }),
             #[cfg(test)]
             n_found: AtomicU64::new(0),
         }

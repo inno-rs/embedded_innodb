@@ -71,6 +71,7 @@ const FILE_PAGES: u32 = 212;
 const VALUES: [usize; 2] = [100, 16_000];
 
 const NOT_ITS_TURN: &str = "a reader passed a writer out of turn";
+const STARVES: &str = "readers pass a writer again and again";
 const TORN: &str = "half of a change";
 const LOST: &str = "a change is lost";
 const GIVEN_UP: &str = "a read ended with its reader";
@@ -1218,6 +1219,64 @@ fn blocking_latches() {
     });
 }
 
+/// Readers latch a page again and again while a writer waits for it. Some of them
+/// pass it while it sleeps, but only a few.
+fn readers_beside_a_writer() {
+    const READERS: u32 = 2;
+    // When the third one leaves, the writer has waited for long. The others may
+    // have come in before that.
+    const MOST: u32 = 3 + READERS;
+    let l = Arc::new(Latches {
+        lot: ParkingLot::new(1),
+        words: Default::default(),
+        holders: StdMutex::default(),
+    });
+    assert!(l.words[0].claim());
+    l.words[0].unlock_x();
+    // How many have passed the writer since it sleeps.
+    let passed = Arc::new(StdMutex::new(None));
+    let readers: Vec<_> = (0..READERS)
+        .map(|_| {
+            let (l, passed) = (l.clone(), passed.clone());
+            shuttle::thread::spawn(move || {
+                for _ in 0..2 * MOST {
+                    let latch = l.lot.latch(&l.words[0], LatchMode::Shared);
+                    block_thread_on(latch).unwrap();
+                    if let Some(n) = &mut *passed.lock().unwrap() {
+                        *n += 1;
+                        assert!(*n <= MOST, "{STARVES}");
+                    }
+                    l.enter(0, LatchMode::Shared);
+                    shuttle::thread::yield_now();
+                    l.leave(0, LatchMode::Shared);
+                }
+            })
+        })
+        .collect();
+    let mut latch = pin!(l.lot.latch(&l.words[0], LatchMode::Exclusive));
+    block_thread_on(poll_fn(|cx| {
+        let r = latch.as_mut().poll(cx);
+        let mut passed = passed.lock().unwrap();
+        match r.is_pending() {
+            true => _ = passed.get_or_insert(0),
+            false => *passed = None,
+        }
+        r
+    }))
+    .unwrap();
+    l.enter(0, LatchMode::Exclusive);
+    l.leave(0, LatchMode::Exclusive);
+    for r in readers {
+        r.join().unwrap();
+    }
+    assert_eq!(l.lot.waiter_count(), 0);
+}
+
+#[test]
+fn readers_cannot_starve_a_writer() {
+    check_n(SCHEDULES, readers_beside_a_writer);
+}
+
 /// Two readers search the same page again and again, as steps do, while a writer
 /// changes it. A reader passes a waiting writer only after a wait of its own, and
 /// the same one only once. So the writer gets its turn, and nobody waits for
@@ -1322,6 +1381,10 @@ pub(super) const DROP_WRITTEN: &str = "drop_written";
 const READ_DROPPED: &str = "read_dropped";
 /// A writer that gives up doesn't wake the readers behind it.
 pub(super) const NO_HAND_OVER: &str = "no_hand_over";
+/// A writer that waits never keeps new readers out.
+pub(super) const NEVER_STOPS_READERS: &str = "never_stops_readers";
+/// The last reader that has passed a sleeping writer doesn't wake it.
+pub(super) const LAST_ONE_IS_SILENT: &str = "last_one_is_silent";
 /// A reader that is the last one doesn't wake the writer.
 pub(crate) const SILENT_RELEASE: &str = "silent_release";
 /// A reader passes a waiting writer although it hasn't waited itself.
@@ -1398,6 +1461,17 @@ fn planted_reader_out_of_turn_is_found() {
 #[test]
 fn planted_spinner_out_of_turn_is_found() {
     finds("a_writer_is_passed_only_once", SPINNER_PASSES, NOT_ITS_TURN);
+}
+
+#[test]
+fn planted_starving_writer_is_found() {
+    let test = "readers_cannot_starve_a_writer";
+    finds(test, NEVER_STOPS_READERS, STARVES);
+}
+
+#[test]
+fn planted_silence_of_the_last_reader_is_found() {
+    finds("readers_cannot_starve_a_writer", LAST_ONE_IS_SILENT, "deadlock");
 }
 
 #[test]
