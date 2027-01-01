@@ -44,7 +44,7 @@ use crate::{
         PREFIX_MAX_NODE_PTR_SIZE, PREFIX_MAX_REC_SIZE,
     },
     trx::trx0changes::{Changes, Flag},
-    ut::ut0sync::{AtomicU64, AtomicUsize, Mutex, Ordering},
+    ut::ut0sync::{AtomicBool, AtomicU64, AtomicUsize, Mutex, Ordering},
 };
 
 #[cfg(all(test, innodb_shuttle))]
@@ -797,6 +797,8 @@ pub struct TableShared {
     ddl_trx: AtomicU64,
     /// See [`Self::index_dropped`].
     index_dropped: Flag,
+    /// See [`Self::is_gone`].
+    gone: AtomicBool,
 }
 
 impl TableShared {
@@ -869,6 +871,19 @@ impl TableShared {
     pub(crate) fn forget_ddl_trx(&self, trx_id: u64) {
         let (now, never) = (Ordering::AcqRel, Ordering::Relaxed);
         self.ddl_trx.compare_exchange(trx_id, 0, now, never).ok();
+    }
+
+    /// Whether `DictSys::table_get_on_id_in_cache` doesn't find the table, or
+    /// finds it dropped. [`DictSys`](super::dict0dict::DictSys) notes that with
+    /// each such change, under the same lock. So whoever has a table open needs
+    /// no look into the cache as long as this is `false`. If it is `true`, the
+    /// table may have come back with another [`TableShared`].
+    pub(crate) fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_gone(&self, gone: bool) {
+        self.gone.store(gone, Ordering::Release);
     }
 
     /// Whether an index of the table was dropped, so that a cursor has to

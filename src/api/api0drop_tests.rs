@@ -7,6 +7,7 @@ use std::{sync::Arc, time::Duration};
 use rstest::rstest;
 
 use super::{
+    api0ddl::check_is_there,
     api0meet_tests::{
         begin, cascade, constraint, create, ddl, delete, delete_with,
         files_gone, find, index_id, insert, insert_with, rows, schema, start,
@@ -19,7 +20,7 @@ use crate::{
         dict0boot::{SYS_COLUMNS, SYS_INDEXES, SYS_TABLES},
         dict0crea::{FkAction, ForeignKeySpec, SysTableWriter},
         dict0load::{SysKey, SysTableReader},
-        dict0mem::FIL_NULL,
+        dict0mem::{DictTable, FIL_NULL},
         dict0rec::{SysCols, SysIndexesRow, SysTablesRow},
     },
     ibuf::ibuf0types::ibuf_index,
@@ -280,6 +281,73 @@ async fn an_end_while_a_dropped_table_is_open(
     create(&e, "db/t", false, 7).await;
     assert_eq!(rows(&e, "db/t").await.len(), 7);
     assert_eq!(rows(&e, "db/a").await.len(), 5);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A table is dropped or created, and that is committed or undone. Who has had
+/// it open since before learns from the mark that it may be gone, and then from
+/// the dictionary that it is. So does a statement of a cursor.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_table_learns_that_it_is_gone(
+    #[values("commit", "rollback", "savepoint")] end: &str,
+    #[values("whole", "missing")] file: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let whole = file == "whole";
+    if !whole {
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+        std::fs::remove_file(dir.path().join("db/t.ibd")).unwrap();
+        e = start(dir.path()).await;
+        assert!(e.open_table("db/t", None).await.is_err());
+    }
+    let srv = e.srv().unwrap().clone();
+    let t = srv.dict.table_check_if_in_cache(b"db/t").unwrap();
+    assert_eq!(t.ibd_file_missing, !whole);
+    let trx = begin(&e).await;
+    let mut c = match whole {
+        true => Some(e.open_table("db/t", Some(&trx)).await.unwrap()),
+        false => None,
+    };
+    let seen = |t: &DictTable| {
+        (t.shared.is_gone(), check_is_there(&srv, t.id, &t.shared).is_ok())
+    };
+    let (there, gone) = ((false, true), (true, false));
+    assert_eq!(seen(&t), there);
+
+    let d = ddl(&e).await;
+    d.savepoint_take(b"s").await.unwrap();
+    d.table_drop("db/t").await.unwrap();
+    assert_eq!(seen(&t), gone);
+    let mut s = TableSchema::new("db/new", TblFmt::Dynamic, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    d.table_create(&s).await.unwrap();
+    let new = srv.dict.table_check_if_in_cache(b"db/new").unwrap();
+    assert_eq!(seen(&new), there);
+    if end == "savepoint" {
+        d.savepoint_rollback(Some(b"s")).await.unwrap();
+        assert_eq!((seen(&t), seen(&new)), (there, gone));
+    }
+    match end {
+        "rollback" => d.rollback().await.unwrap(),
+        _ => d.commit().await.unwrap(),
+    }
+    let committed = end == "commit";
+    let (old, new) = (seen(&t), seen(&new));
+    assert_eq!(
+        (old, new),
+        if committed { (gone, there) } else { (there, gone) }
+    );
+    if let Some(c) = &mut c {
+        let r = c.lock(LckMode::Ix).await.map_err(|e| e.code());
+        let want = if committed { Err(DbErr::TableNotFound) } else { Ok(()) };
+        assert_eq!(r, want);
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    drop((t, srv));
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

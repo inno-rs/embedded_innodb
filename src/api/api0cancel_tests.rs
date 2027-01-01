@@ -11,7 +11,8 @@ use rstest::rstest;
 use tracing::Level;
 
 use super::{
-    api0eng::srv_startup, api0lsn_tests::config_in, api0meet_tests as meet, *,
+    api0ddl::check_is_there, api0eng::srv_startup, api0lsn_tests::config_in,
+    api0meet_tests as meet, *,
 };
 use crate::{
     btr::{
@@ -2697,13 +2698,19 @@ async fn failed_truncate_is_undone() {
         reader.first().await.unwrap();
         trx.schema_lock_exclusive().await.unwrap();
         let c = db.engine.open_table("db/t", Some(&trx)).await.unwrap();
-        let pool = &db.engine.srv().unwrap().stack.pool;
+        let srv = db.engine.srv().unwrap().clone();
+        let t = srv.dict.table_check_if_in_cache(b"db/t").unwrap();
+        let pool = &srv.stack.pool;
         pool.ensure_free(setup.frames as usize - 4).await.unwrap();
         db.io.fail_read(n);
         let r = c.truncate().await;
         let last = !db.io.read_failed();
         db.io.fail_read(u64::MAX);
         assert!(r.is_ok() || !last);
+        // Who has the table open learns which of the two it is.
+        assert_eq!(t.shared.is_gone(), r.is_ok(), "{n}");
+        check_is_there(&srv, t.id, &t.shared).unwrap();
+        drop((t, srv));
         let want = match r {
             Ok(_) => table(std::iter::empty()),
             Err(_) if trx.itrx().unwrap().state() == ITrxState::NotStarted => {
