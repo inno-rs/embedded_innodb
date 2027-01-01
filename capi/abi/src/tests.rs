@@ -1244,6 +1244,118 @@ fn start_with_table() -> tempfile::TempDir {
     dir
 }
 
+/// A scan with `force_recovery` comes to a row whose key is damaged, the last
+/// one of its page (`up`) or the first, and the next page has to be read. It
+/// goes on there and finds all rows.
+fn a_scan_passes_a_wrong_key(up: bool) {
+    const ROWS: u32 = 3000;
+    /// The second column of row `n`.
+    fn mark(n: u32) -> u32 {
+        0xABCD_0000 + n
+    }
+    let _serial = SERIAL.lock();
+    let dir = start_with_table();
+    // SAFETY: valid arguments and live handles throughout.
+    unsafe {
+        let trx = ib_trx_begin(2);
+        let mut crsr: ib_crsr_t = null_mut();
+        let name = c"test/t".as_ptr();
+        assert_eq!(ib_cursor_open_table(name, trx, &mut crsr), SUCCESS);
+        assert_eq!(ib_cursor_lock(crsr, 1), SUCCESS);
+        let tpl = ib_clust_read_tuple_create(crsr);
+        for n in 0..ROWS {
+            assert_eq!(ib_tuple_write_u32(tpl, 0, n), SUCCESS);
+            assert_eq!(ib_tuple_write_u32(tpl, 1, mark(n)), SUCCESS);
+            assert_eq!(ib_cursor_insert_row(crsr, tpl), SUCCESS);
+        }
+        ib_tuple_delete(tpl);
+        assert_eq!(ib_cursor_close(crsr), SUCCESS);
+        assert_eq!(ib_trx_commit(trx), SUCCESS);
+        assert_eq!(ib_shutdown(0), SUCCESS);
+    }
+
+    let files = walk(dir.path()).into_iter();
+    let mut damaged = 0;
+    for path in files.filter(|p| p.extension().is_some_and(|e| e == "ibd")) {
+        let mut data = std::fs::read(&path).unwrap();
+        for page in data.chunks_mut(16 << 10) {
+            // The type of an index page, and the level of a leaf.
+            if page[24..26] != 17855u16.to_be_bytes() || page[64..66] != [0, 0]
+            {
+                continue;
+            }
+            // The columns have a sign, whose bit is stored inverted. The
+            // transaction id and the roll pointer are in between.
+            let at = |n: u32| {
+                let [key, mark] =
+                    [n, mark(n)].map(|v| (v ^ (1 << 31)).to_be_bytes());
+                (94..page.len() - 21).find(|&i| {
+                    page[i..i + 4] == key && page[i + 17..i + 21] == mark
+                })
+            };
+            let found: Vec<_> = (0..ROWS).filter_map(at).collect();
+            if at(0).is_none() && at(ROWS - 1).is_none() && damaged == 0 {
+                let i = if up { found[found.len() - 1] } else { found[0] };
+                page[i..i + 4].fill(0xFF);
+                damaged += 1;
+            }
+        }
+        std::fs::write(&path, data).unwrap();
+    }
+    assert_eq!(damaged, 1);
+
+    // SAFETY: valid arguments and live handles throughout.
+    unsafe {
+        assert_eq!(ib_init(), SUCCESS);
+        let home = format!("{}/", dir.path().display());
+        let home = std::ffi::CString::new(home).unwrap();
+        for var in [c"data_home_dir", c"log_group_home_dir"] {
+            assert_eq!(cfg_set(var.as_ptr(), home.as_ptr()), SUCCESS);
+        }
+        let size = (4 << 20) as c_ulong;
+        assert_eq!(cfg_set(c"log_file_size".as_ptr(), size), SUCCESS);
+        let level = c"force_recovery".as_ptr();
+        assert_eq!(cfg_set(level, 1 as c_ulong), SUCCESS);
+        assert_eq!(ib_startup(c"Barracuda".as_ptr()), SUCCESS);
+        let trx = ib_trx_begin(2);
+        let mut crsr: ib_crsr_t = null_mut();
+        let name = c"test/t".as_ptr();
+        assert_eq!(ib_cursor_open_table(name, trx, &mut crsr), SUCCESS);
+        let tpl = ib_clust_read_tuple_create(crsr);
+        let mut rows = Vec::new();
+        let mut err =
+            if up { ib_cursor_first(crsr) } else { ib_cursor_last(crsr) };
+        while err == SUCCESS {
+            assert_eq!(ib_cursor_read_row(crsr, tpl), SUCCESS);
+            let mut v = 0u32;
+            assert_eq!(ib_tuple_read_u32(tpl, 1, &mut v), SUCCESS);
+            rows.push(v);
+            assert!(rows.len() <= ROWS as usize, "rows come again");
+            err = if up { ib_cursor_next(crsr) } else { ib_cursor_prev(crsr) };
+        }
+        assert_eq!(err, code(DbErr::EndOfIndex));
+        if !up {
+            rows.reverse();
+        }
+        assert_eq!(rows.len(), ROWS as usize);
+        assert!(rows.into_iter().eq((0..ROWS).map(mark)));
+        ib_tuple_delete(tpl);
+        assert_eq!(ib_cursor_close(crsr), SUCCESS);
+        assert_eq!(ib_trx_commit(trx), SUCCESS);
+        assert_eq!(ib_shutdown(0), SUCCESS);
+    }
+}
+
+#[test]
+fn a_scan_forward_passes_a_wrong_key() {
+    a_scan_passes_a_wrong_key(true);
+}
+
+#[test]
+fn a_scan_backward_passes_a_wrong_key() {
+    a_scan_passes_a_wrong_key(false);
+}
+
 /// If a change fails after its undo record is written, the call undoes it, and
 /// the transaction goes on.
 #[test]

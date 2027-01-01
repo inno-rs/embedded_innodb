@@ -191,6 +191,12 @@ impl BtrPcur {
         self.stored.is_some()
     }
 
+    /// Whether the stored position is on a damaged page. A search by its key
+    /// might not find it again.
+    pub(crate) fn is_salvaged(&self) -> bool {
+        self.stored.as_ref().is_some_and(|s| s.salvaged)
+    }
+
     /// `btr_pcur_open_func`: searches the leaf level with `mode` and
     /// `latch_mode`.
     #[cfg(any(test, feature = "test-hooks"))]
