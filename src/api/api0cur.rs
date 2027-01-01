@@ -49,7 +49,7 @@ use crate::{
         btr0pcur::{BtrPcur, PosState},
         btr0types::BTR_SEARCH_LEAF,
     },
-    data::data0types::{DATA_CLIENT, DATA_FIXBINARY, DField, DTuple},
+    data::data0types::{DATA_CLIENT, DATA_FIXBINARY, DTuple},
     innodb::innodb0types::DbErr as InnerErr,
     lock::{lock0trx::IsolationLevel, lock0types::LockMode},
     mtr::{mtr0env::Waits, mtr0stop::Stop},
@@ -71,7 +71,7 @@ use crate::{
             RecCopy, RowIndex, RowTable, col_dtype, null_field, set_field,
             tuple_of,
         },
-        row0upd::{Upd, UpdField, dfield_datas_are_binary_equal},
+        row0upd::{Upd, UpdField},
         row0updn::{
             RestOfDelete, UpdNode, row_try_change, row_update_for_client,
             row_update_from,
@@ -1907,7 +1907,11 @@ fn intention(mode: LckMode) -> LckMode {
 
 /// The columns that differ between the row tuples `old` and `new`, with their
 /// new values.
-fn changes_of(rt: &RowTable, old: &Tuple, new: &Tuple) -> Result<Upd> {
+pub(super) fn changes_of(
+    rt: &RowTable,
+    old: &Tuple,
+    new: &Tuple,
+) -> Result<Upd> {
     if old.kind() != TupleKind::Row || new.kind() != TupleKind::Row {
         return Err(Error::new(DbErr::DataMismatch));
     }
@@ -1925,21 +1929,16 @@ fn changes_of(rt: &RowTable, old: &Tuple, new: &Tuple) -> Result<Upd> {
         if v == old {
             continue;
         }
-        let new_val = field_of(rt, i, v);
-        if !dfield_datas_are_binary_equal(&field_of(rt, i, old), &new_val)
+        let [old, v] = [old, v].map(|v| v.map(|v| padded(rt, i, v)));
+        if old != v
             && let Some(field_no) = rt.clust_pos(i)
         {
+            let mut new_val = null_field(col_dtype(&rt.dict.cols[i]));
+            set_field(&mut new_val, v.as_deref());
             update.fields.push(UpdField { field_no, new_val, orig_len: 0 });
         }
     }
     Ok(update)
-}
-
-/// The row field of column `col` of `rt` with value `v`.
-fn field_of(rt: &RowTable, col: usize, v: Option<&[u8]>) -> DField {
-    let mut f = null_field(col_dtype(&rt.dict.cols[col]));
-    set_field(&mut f, v.map(|v| padded(rt, col, v)).as_deref());
-    f
 }
 
 /// The value `v` as column `col` of `rt` stores it.

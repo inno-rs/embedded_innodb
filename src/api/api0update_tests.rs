@@ -10,6 +10,7 @@ use tokio::time::timeout;
 
 use super::{
     api0ahead_tests::{Setup, table},
+    api0cur::changes_of,
     api0force_tests,
     api0insert_tests::{
         Kind, LIMIT, Planted, begin, create, fill, insert, leaf_of, log,
@@ -28,6 +29,7 @@ use crate::{
     innodb::innodb0types::PageId,
     lock::lock0types::LockMode,
     mtr::mtr0mtr::MtrLogSink,
+    row::row0types::dfield_bytes,
     srv::PageFormat,
     tests::test0rules::Plant,
     trx::{trx0sys::TRX_SYS_SYSTEM_RSEG_ID, trx0types::TrxDictOp},
@@ -117,6 +119,70 @@ async fn rows(e: &Engine, name: &str) -> Vec<(u32, usize, u8)> {
     drop(c);
     trx.commit().await.unwrap();
     all
+}
+
+/// An update has the columns that differ as the table stores them: a short value
+/// of a column of a fixed length is the same as one with zeros after it.
+#[tokio::test]
+async fn an_update_has_the_columns_that_differ() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let trx = begin(&e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/fixed", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    s.add_col("b", ColType::Binary, ColAttr::NONE, 0, 20).unwrap();
+    s.add_varchar_col("c", 40).unwrap();
+    let mut pk = s.add_index("PRIMARY").unwrap();
+    pk.add_col("a", 0).unwrap();
+    pk.set_clustered();
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    let c = e.open_table("db/fixed", None).await.unwrap();
+    let rt = &c.live.as_ref().unwrap().rt;
+    let long = [b'x'; 20];
+    let values: [Option<&[u8]>; 7] = [
+        None,
+        Some(b""),
+        Some(b"ab"),
+        Some(b"ab\0"),
+        Some(b"ab\0c"),
+        Some(&long[..19]),
+        Some(&long),
+    ];
+    for (col, len) in [(1, 20), (2, 0)] {
+        let stored = |v: Option<&[u8]>| {
+            v.map(|v| {
+                let mut v = v.to_vec();
+                v.resize(v.len().max(len), 0);
+                v
+            })
+        };
+        for (old, new) in
+            values.iter().flat_map(|o| values.iter().map(move |n| (*o, *n)))
+        {
+            let row = |v| {
+                let mut t = c.clust_read_tuple_create();
+                t.write_u32(0, 1).unwrap();
+                t.col_set_value(col, v).unwrap();
+                t
+            };
+            let upd = changes_of(rt, &row(old), &row(new)).unwrap();
+            let got: Vec<_> = upd
+                .fields
+                .iter()
+                .map(|f| (f.field_no, dfield_bytes(&f.new_val)))
+                .collect();
+            let (old, new) = (stored(old), stored(new));
+            let pos = rt.clust_pos(col).unwrap();
+            match old == new {
+                true => assert_eq!(got, []),
+                false => assert_eq!(got, [(pos, new.as_deref())]),
+            }
+        }
+    }
+    drop(c);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
 /// Each page that a change needs is missing once. It stops there, has written
