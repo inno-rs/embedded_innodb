@@ -1530,6 +1530,54 @@ fn on_small_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     })
 }
 
+/// Compares `v` with the first row of `test/t` that isn't below it.
+fn search_row(v: u32) -> c_int {
+    // SAFETY: valid arguments and live handles throughout.
+    unsafe {
+        let trx = ib_trx_begin(2);
+        let mut crsr: ib_crsr_t = null_mut();
+        let name = c"test/t".as_ptr();
+        assert_eq!(ib_cursor_open_table(name, trx, &mut crsr), SUCCESS);
+        let key = ib_clust_search_tuple_create(crsr);
+        assert_eq!(ib_tuple_write_u32(key, 0, v), SUCCESS);
+        let mut res = 1;
+        assert_eq!(ib_cursor_moveto(crsr, key, 2, &mut res), SUCCESS);
+        ib_tuple_delete(key);
+        assert_eq!(ib_cursor_close(crsr), SUCCESS);
+        assert_eq!(ib_trx_commit(trx), SUCCESS);
+        res
+    }
+}
+
+/// A search that has to read a page returns the same comparison as one that
+/// finds all pages in the pool.
+#[test]
+fn a_search_reads_its_page() {
+    let _serial = SERIAL.lock();
+    let dir = start_with_table();
+    // SAFETY: valid arguments and live handles throughout.
+    unsafe {
+        let (trx, crsr, tpl) = open_and_insert();
+        // Enough even numbers for several leaves.
+        for v in (1_000..5_000).step_by(2) {
+            assert_eq!(ib_tuple_write_u32(tpl, 0, v), SUCCESS);
+            assert_eq!(ib_cursor_insert_row(crsr, tpl), SUCCESS);
+        }
+        ib_tuple_delete(tpl);
+        assert_eq!(ib_cursor_close(crsr), SUCCESS);
+        assert_eq!(ib_trx_commit(trx), SUCCESS);
+        for (v, res) in [(3_000, 0), (3_001, -1)] {
+            // After a start, the pool has no leaf.
+            assert_eq!(ib_shutdown(0), SUCCESS);
+            assert_eq!(ib_init(), SUCCESS);
+            set_dir(&format!("{}/", dir.path().display()));
+            assert_eq!(ib_startup(null()), SUCCESS);
+            assert_eq!([search_row(v), search_row(v)], [res; 2], "{v}");
+        }
+        assert_eq!(ib_shutdown(0), SUCCESS);
+    }
+}
+
 /// Inserts a row of `test/t` in a transaction of its own.
 fn insert_row(v: u32) {
     // SAFETY: valid arguments and live handles throughout.
