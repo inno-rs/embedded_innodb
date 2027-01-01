@@ -765,7 +765,8 @@ pub async fn row_update_for_client(
 }
 
 /// [`row_update_for_client`] of the row at `pcur`, if that takes no waiting
-/// and no read: an update in place, or a delete mark without an `update`.
+/// and no read: an update in place that changes no column of any index, or a
+/// delete mark without an `update`, if there is no other index.
 /// `None`: it has to wait, or it is one of the rarer cases. Then no page has
 /// changed, and the caller goes the ordinary way. The transaction may have got
 /// its id and the IX lock, which that needs, too. After an error, the caller
@@ -783,12 +784,12 @@ pub(crate) fn row_try_change(
 ) -> Option<Result<(), (DbErr, TrxSavept)>> {
     let index = table.clust();
     let def = &index.def;
-    if table.indexes.len() != 1
-        || !index.is_unique()
+    if !index.is_unique()
         || index.is_dropped()
         || table.dict.zip_size() != 0
         || table.has_foreign_keys()
         || env.sys.dml_needed_delay() != 0
+        || update.is_none() && table.indexes.len() != 1
         || update.is_some_and(|u| {
             row_upd_changes_some_index_ord_field_binary(table, u)
         })

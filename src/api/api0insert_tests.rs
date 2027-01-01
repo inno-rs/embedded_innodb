@@ -46,6 +46,8 @@ const PAGE: usize = 16 << 10;
 pub(super) enum Kind {
     Plain,
     Secondary,
+    /// With a third column `w`, which has an index.
+    Beside,
     NoKey,
 }
 
@@ -65,6 +67,10 @@ pub(super) async fn create(e: &Engine, name: &str, kind: Kind) {
     }
     if kind == Kind::Secondary {
         s.add_index("by_v").unwrap().add_col("v", 20).unwrap();
+    }
+    if kind == Kind::Beside {
+        s.add_u32_col("w").unwrap();
+        s.add_index("by_w").unwrap().add_col("w", 0).unwrap();
     }
     trx.table_create(&s).await.unwrap();
     trx.commit().await.unwrap();
@@ -88,7 +94,15 @@ pub(super) fn row(c: &Cursor<'_>, a: u32, len: usize) -> Tuple {
     let mut t = c.clust_read_tuple_create();
     t.write_u32(0, a).unwrap();
     t.col_set_value(1, Some(&vec![a as u8; len])).unwrap();
+    set_w(&mut t, a);
     t
+}
+
+/// The column `w` of the row `a`, if there is one: many rows have the same.
+pub(super) fn set_w(t: &mut Tuple, a: u32) {
+    if t.n_user_cols() > 2 {
+        t.write_u32(2, a % 70).unwrap();
+    }
 }
 
 pub(super) async fn insert(
