@@ -23,6 +23,7 @@ use crate::{
         row0ext::{ExternRead, RowExt},
         row0key::Values,
         row0types::{RecCopy, RowIndex, RowTable, dfield_bytes, set_field},
+        row0upd::Upd,
     },
     ut::ut0sync::Mutex,
 };
@@ -126,15 +127,21 @@ pub(crate) fn row_set_index_entry_of<V: Deref<Target = [u8]>>(
 }
 
 /// [`row_build_index_entry`] for the row whose record in the clustered index
-/// has `values`, all of them in the record.
+/// has `values`, all of them in the record, with the new ones of `update`.
 pub(crate) fn row_build_index_entry_of_rec(
     table: &RowTable,
     values: &Values<'_>,
+    update: Option<&Upd>,
     index: &RowIndex,
 ) -> Option<DTuple> {
     let mut entry = index.entry_template();
     row_set_index_entry_of(index, &mut entry, |col_no| {
-        Some((values.get(table.clust_pos(col_no)?).ok()?, false))
+        let pos = table.clust_pos(col_no)?;
+        let v = match update.and_then(|u| u.field_by_field_no(pos)) {
+            Some(new) => dfield_bytes(&new.new_val),
+            None => values.get(pos).ok()?,
+        };
+        Some((v, false))
     })?;
     Some(entry)
 }

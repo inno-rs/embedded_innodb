@@ -319,21 +319,27 @@ pub fn row_upd_changes_ord_field_binary(
     index: &RowIndex,
     update: &Upd,
 ) -> bool {
+    row_upd_changes_ord_field_of(table, index, update, |col_no, new| {
+        row.is_some_and(|row| {
+            dfield_datas_are_binary_equal(&row.fields[col_no], new)
+        })
+    })
+}
+
+/// [`row_upd_changes_ord_field_binary`] of the row that `has` a value in a
+/// column or not.
+pub(crate) fn row_upd_changes_ord_field_of(
+    table: &crate::row::row0types::RowTable,
+    index: &RowIndex,
+    update: &Upd,
+    has: impl Fn(usize, &DField) -> bool,
+) -> bool {
     (0..index.n_unique()).any(|i| {
         let col_no = index.col_no(i);
         let Some(col_pos) = table.clust_pos(col_no) else { return false };
         update.fields.iter().any(|uf| {
             uf.field_no == col_pos
-                && match row {
-                    None => true,
-                    Some(row) => {
-                        index.prefix_len(i) > 0
-                            || !dfield_datas_are_binary_equal(
-                                &row.fields[col_no],
-                                &uf.new_val,
-                            )
-                    }
-                }
+                && (index.prefix_len(i) > 0 || !has(col_no, &uf.new_val))
         })
     })
 }

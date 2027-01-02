@@ -19,13 +19,13 @@ after `None`. The async functions do the same.
 The short way returns `None` unless all of this holds:
 
 - The table has a primary key and no foreign key in either direction, and isn't compressed.
-- An update changes no column of the primary key or of another index, and every new value takes as many bytes as the old one. So the record is changed in place.
+- An update changes no column of the primary key or of another unique index, and every new value takes as many bytes as the old one. So the record is changed in place.
 - The row has no value that is stored outside the page.
 - The row isn't marked as deleted. If it is, the ordinary way returns the error.
 - Purge doesn't ask for a delay.
 - The cursor has a stored position. A search without a lock by the whole key doesn't store one.
 
-A delete only sets the mark of the record, so the size doesn't matter for it. It also marks the entries of the row in
+A delete only sets the mark of the record, so the size doesn't matter for it. Both then change
 [the other indexes](#the-other-indexes).
 
 ## The first half: decide
@@ -87,11 +87,20 @@ the page, so this can't become a deadlock.
 
 ## The other indexes
 
-An update that takes the short way changes no other index. A delete marks the entry of the row in each of them, as
-[an insert adds one](insert-without-waiting.md#the-other-indexes): with the step of the ordinary way (`mark_sec_step`), in a
-mini-transaction of its own, and without an undo record. The old row is copied before its record is marked, because the entries are
-found with it. An entry needs an X lock. If nobody is in the way, no lock is made, as in the ordinary way, because the page with the
+A delete marks the entry of the row in each of them. An update does that in the indexes that have a changed column, and then inserts the
+new entry there, as [an insert does](insert-without-waiting.md#the-other-indexes). Both use the steps of the ordinary way (`mark_sec_step` and
+`index_entry_step`), each in a mini-transaction of its own, and without an undo record. So an update can stop in one more place: the old
+entry is marked, and the new one isn't there yet. The ordinary way has this state, too (`EntryStep::New`), and goes on from it.
+
+The old row is copied before its record changes, and the undo record needs this copy anyway. The entries are made from it directly, those of the new row together
+with the new values. Only if the ordinary way has to go on, the whole rows are built for it. The mark of an entry is read in the page.
+
+Marking an entry needs an X lock. If nobody is in the way, no lock is made, as in the ordinary way, because the page with the
 mark says from then on that somebody active may have changed the entry.
+
+An update can set a column back to a value that it had before. Then the entry may still be there with its mark, and the insert takes the mark off.
+The same happens if the collation takes the new value for the same as the old one, for example `abc` and `ABC`. Then the bytes of the
+entry change as well.
 
 If a page is missing or latched, or others have a lock on the entry, the result is `Some(half)`, and `Cursor::end_change` goes on in
 the ordinary way with that index. All that is said there about the turn of the transaction, a dropped call, an error, a panic
@@ -168,12 +177,12 @@ with this mutex: before the changes above, a transaction with eight threads wait
 - The power fails at each step while a transaction updates or deletes rows, with all three pools. The test finds a planted mistake that logs the row
   without its undo record.
 - With Shuttle, several transactions change the same rows, with and without a lock from a search. No change is lost.
-- Deletes stop at each page and at a lock in another index, go on, are dropped, wait too long, or meet a crash or a panic, as
+- Deletes and updates stop at each page and at a lock in another index, updates also between the two entries, go on, are dropped, wait too long, or meet a crash or a panic, as
   for an insert. Shuttle rolls their transaction back meanwhile.
 - The lock on the table: all four modes when it is free, and eight reasons why it isn't granted at once. The ordinary way then gets
   the lock or finds the error. A test also drops or truncates the table just between the first check and the lock.
 
 ## What comes later
 
-- **Updates of the columns of other indexes.**
+- **Updates of the columns of other unique indexes.** They need a search for duplicates, which can have to wait.
 - **Updates that change the size of a row**, if the page has room.

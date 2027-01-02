@@ -36,7 +36,11 @@ mod tests {
             row0ext::{ExternRead, RowExt},
             row0row::*,
             row0test::{Env, IndexSpec, SPACE, key1, t1_row},
-            row0types::{RecCopy, RowIndex, dfield_bytes, set_field},
+            row0types::{
+                RecCopy, RowIndex, col_dtype, data_field, dfield_bytes,
+                null_field, set_field,
+            },
+            row0upd::{Upd, UpdField, try_row_upd_replace},
         },
         srv::KeyFormat,
     };
@@ -187,7 +191,8 @@ mod tests {
     }
 
     /// The entries made from a record of the clustered index are those made from
-    /// the row, also if its key has only the beginning of a column.
+    /// the row, also if its key has only the beginning of a column, and after an
+    /// update.
     #[rstest]
     #[tokio::test]
     async fn entries_of_a_record(
@@ -217,11 +222,23 @@ mod tests {
         let clust = row_build_index_entry(&row, None, t.clust()).unwrap();
         let rec = RecCopy::from_tuple(&t.clust().def, &clust, 0).unwrap();
         let values = t.clust().values(&rec).unwrap();
+        let new_val = match b {
+            None => data_field(col_dtype(&t.dict.cols[1]), b"new value"),
+            Some(_) => null_field(col_dtype(&t.dict.cols[1])),
+        };
+        let field_no = t.clust_pos(1).unwrap();
+        let fields = vec![UpdField { field_no, new_val, orig_len: 0 }];
+        let update = Upd { info_bits: 0, fields };
+        let mut new = row.clone();
+        try_row_upd_replace(&t, &mut new, &update, None).unwrap();
         for index in &t.indexes[1..] {
-            let of_rec = row_build_index_entry_of_rec(&t, &values, index);
-            let of_row = row_build_index_entry(&row, None, index);
-            assert!(of_row.is_some());
-            assert_eq!(format!("{of_rec:?}"), format!("{of_row:?}"));
+            for (row, update) in [(&row, None), (&new, Some(&update))] {
+                let of_rec =
+                    row_build_index_entry_of_rec(&t, &values, update, index);
+                let of_row = row_build_index_entry(row, None, index);
+                assert!(of_row.is_some());
+                assert_eq!(format!("{of_rec:?}"), format!("{of_row:?}"));
+            }
         }
     }
 

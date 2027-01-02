@@ -980,20 +980,40 @@ fn try_further_entries<V: Deref<Target = [u8]>>(
         let set =
             row_set_index_entry_of(index, entry, |i| Some((value(i)?, false)));
         // The ordinary way returns the error.
-        if set.is_none() || check_key_size(index, entry).is_err() {
+        if set.is_none() {
             return Ok(pos);
         }
-        let r = env.io.try_step(|io| {
-            let (mode, big) = (BTR_MODIFY_LEAF, &mut None);
-            index_entry_step(io, &mut rt, index, entry, mode, false, big)
-        });
-        match r {
-            Some(Ok(Low::Done(split))) => debug_assert!(split.is_none()),
-            Some(Err(e)) if e != DbErr::LockWait => return Err(e),
-            _ => return Ok(pos),
+        if !try_further_entry(env, &mut rt, index, entry)? {
+            return Ok(pos);
         }
     }
     Ok(table.indexes.len())
+}
+
+/// Inserts `entry` into `index`, which isn't the clustered one, or returns
+/// `false` if that has to wait. `rt` is [`RowTrx::only_now`].
+pub(crate) fn try_further_entry(
+    env: &RowEnv,
+    rt: &mut RowTrx<'_>,
+    index: &RowIndex,
+    entry: &mut DTuple,
+) -> Result<bool, DbErr> {
+    // The ordinary way returns the error.
+    if check_key_size(index, entry).is_err() {
+        return Ok(false);
+    }
+    let r = env.io.try_step(|io| {
+        let (mode, big) = (BTR_MODIFY_LEAF, &mut None);
+        index_entry_step(io, rt, index, entry, mode, false, big)
+    });
+    match r {
+        Some(Ok(Low::Done(split))) => {
+            debug_assert!(split.is_none());
+            Ok(true)
+        }
+        Some(Err(e)) if e != DbErr::LockWait => Err(e),
+        _ => Ok(false),
+    }
 }
 
 // ---------------------------------------------------------------------------
