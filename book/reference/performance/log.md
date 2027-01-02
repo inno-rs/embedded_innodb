@@ -76,13 +76,32 @@ The parts of a transaction, as the mean of the normal mix, both engines with the
 - **The other parts** add 31 094 instructions together. The buffer pool, the dictionary and the pages take fewer here. The row, the log, the undo record, the lock table and the tree take more.
 - **Delivery and stock level** are only 8 % of the transactions, but 38 % of our instructions. Stock level reads many rows and has the largest difference, 59 % more instructions than in 1.0.6. There the pages cost more as well,
   1 397 632 instead of 846 861 instructions.
+- **The hash index of 1.0.6** is the reason why it needs fewer instructions for the pages of a stock level. It finds the leaf for about 7 of 10 searches without going down the tree, so 1.0.6 searches 192 pages instead of 655.
+  This engine has no such index, because it is out of the scope of the port. Without it, 1.0.6 needs more instructions for the pages than this engine. Both engines have
+  the profile from YCSB here. The numbers for the pages leave out library functions like `memcpy`, so they are a little lower than the ones above:
 
-**The C layer is being changed.** These are the numbers before, with the profile from YCSB. Instructions and calls are those of a new order. The numbers after the change will be added here:
+  |Stock level|for the pages|all instructions|
+  |---|---:|---:|
+  | this engine, 18a17a65 | 1 368 471 | 4 023 318 |
+  | 1.0.6 | 841 426 | 2 568 365 |
+  | 1.0.6 without its hash index | 1 749 441 | 3 613 818 |
 
-|State|transactions per second in the mix|instructions|in the C layer|in the allocator|calls of `malloc`|
+**The C layer is being changed.** Two changes are done: the tuples of a cursor share the description of their columns, and an update compares the rows without copies of them. The table has the profile from YCSB on both sides.
+Instructions and calls are those of a new order. The last column has the calls of `malloc`:
+
+|State|transactions per second in the mix|instructions|in the C layer|in the allocator|calls|
 |---|---:|---:|---:|---:|---:|
-| before, e1a04b4a | 4 435 | 773 366 | 149 113 | 123 915 | 1 052 |
-| after | not measured yet | | | | |
+| e1a04b4a, as above | 4 435 | 773 366 | 149 113 | 123 915 | 1 052 |
+| fbb1890d, just before the two changes | 4 761 | 760 592 | 149 385 | 119 497 | 1 043 |
+| aecfb052, with both | 4 878 | 734 359 | 133 936 | 109 780 | 890 |
+| 1.0.6 | 7 188 | 633 559 | 43 153 | 93 014 | 341 |
+
+- **The two changes** save 26 233 instructions and 153 calls of `malloc` for a new order, and the mix is 2.5 % faster. Each run with them was faster than each run without them.
+- **The times** of the last three rows were measured together, in the same way as above, but with fewer runs: three for 1.0.6, and three or four for each of three link orders of this engine. For this
+  engine, the number is the mean of the three medians. The link orders differ by less than 1 %.
+- **The first row** is from the measurement above and has a link order of its own. So the step from 4 435 to 4 761 isn't a clean comparison. Between these two commits are changes to inserts, deletes, the merging of pages,
+  cursors and the log.
+- **1.0.6** still does 1.47 times as many transactions. A third change of the C layer, which keeps short values in the tuple itself, isn't finished.
 
 **Not measured:** several threads, the work that other threads do for a transaction, and a processor's own way of loading code and data ahead, which `callgrind` doesn't simulate.
 
