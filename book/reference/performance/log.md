@@ -10,6 +10,47 @@ numbers can't be compared with these.
 
 ---
 
+## 2027-01-01 — One change for reading rows goes in, and one stays out (#901)
+
+**What was measured:** two changes that save instructions in TPC-C, and what they do to reads and scans ([issue #901](https://github.com/inno-rs/inno-rs/issues/901)).
+
+- **The ends of the columns:** the engine has to know where each column of a record ends. Now the index notes which columns have a fixed length, and only the others are looked at in each record. This change goes in.
+- **Longer values in the tuple:** a tuple of the C interface holds values of up to 16 bytes itself, and each longer one has memory of its own. The change raised the limit to 24 bytes. It stays out.
+
+**Commit:** aecfb052, without and with each of the changes. They weren't measured together.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files in memory (`/dev/shm`), nothing else running. The programs had 32 processors for the first change and all 64 for the second.
+**Build:** `--profile release-lto` with a profile from YCSB A, D, E and F. Each version was linked with its functions in four different orders, because the order alone can change the time by a few percent.
+**Method:** one thread, and everything in the buffer pool. TPC-C is the normal mix with 8 warehouses. Reads are YCSB C and scans are YCSB E, with 100 000 rows of 10 columns. All runs were in random order, 4 runs of each program for the first
+change and 2 for the second. They took 4 seconds for the first. For the second, they took 5 seconds for TPC-C and 2 for reads and scans. Each number is the mean of the medians of the four orders. The standard error is that of the
+difference, from the spread between the orders.
+
+The ends of the columns, in transactions or operations per second:
+
+|Work|before|after|difference|standard error|
+|---|---:|---:|---:|---:|
+| TPC-C | 4 751 | 4 823 | +1.5 % | 0.2 % |
+| reads, columns of 100 bytes | 262 835 | 261 988 | −0.3 % | 0.8 % |
+| scans, columns of 100 bytes | 27 363 | 27 984 | +2.3 % | 0.9 % |
+
+For TPC-C and the scans, every order of the new version is faster than every order of the old one. For the reads, the difference is smaller than its error, so they may have become a little slower or not at all.
+
+Longer values in the tuple:
+
+|Work|before|after|difference|standard error|
+|---|---:|---:|---:|---:|
+| TPC-C | 4 881 | 5 200 | +6.5 % | 0.3 % |
+| reads, columns of 10 bytes | 276 873 | 278 214 | +0.5 % | 0.5 % |
+| reads, columns of 20 bytes | 276 166 | 273 303 | −1.0 % | 0.2 % |
+| reads, columns of 100 bytes | 257 226 | 257 292 | 0.0 % | 0.5 % |
+| scans, columns of 10 bytes | 32 537 | 32 071 | −1.4 % | 1.2 % |
+| scans, columns of 20 bytes | 33 495 | 31 692 | −5.4 % | 1.3 % |
+| scans, columns of 100 bytes | 26 904 | 25 841 | −4.0 % | 0.5 % |
+
+TPC-C gains much, because its names and the texts of a stock row are a little longer than 16 bytes. But scans lose 4 to 5 % with columns of 20 and of 100 bytes, and with 8 threads they lose about as much (one run of each program). Faster
+transactions aren't worth slower scans here, so the limit stays at 16 bytes.
+
+**Not measured:** several threads, except for the scans, and columns that are NULL or of mixed lengths.
+
 ## 2027-01-01 — Changes with several indexes (#901)
 
 **What was measured:** the time of an insert, a delete and an update in a table with one to three indexes, before and after four changes, and in InnoDB 1.0.6
@@ -159,7 +200,8 @@ Instructions and calls are those of a new order. The last column has the calls o
   engine, the number is the mean of the three medians. The link orders differ by less than 1 %.
 - **The first row** is from the measurement above and has a link order of its own. So the step from 4 435 to 4 761 isn't a clean comparison. Between these two commits are changes to inserts, deletes, the merging of pages,
   cursors and the log.
-- **1.0.6** still does 1.47 times as many transactions. A third change of the C layer, which keeps short values in the tuple itself, isn't finished.
+- **1.0.6** still does 1.47 times as many transactions. A third change, with values of up to 24 instead of 16 bytes in the tuple itself,
+  [stays out](#2027-01-01--one-change-for-reading-rows-goes-in-and-one-stays-out-901), because it makes scans slower.
 
 **Not measured:** several threads, the work that other threads do for a transaction, and a processor's own way of loading code and data ahead, which `callgrind` doesn't simulate.
 
