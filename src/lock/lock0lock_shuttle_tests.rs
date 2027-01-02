@@ -460,8 +460,8 @@ async fn what_they_know() {
     let sys = LockSys::new();
     let all: Arc<Vec<_>> = Arc::new((1..=3).map(trx).collect());
     let mut tasks = Vec::new();
-    for t in all.iter().cloned() {
-        let (sys, all) = (sys.clone(), all.clone());
+    for t in all.iter() {
+        let (sys, all, t) = (sys.clone(), all.clone(), t.clone());
         tasks.push(spawn(async move {
             use LockMode::{IS, IX, S, X};
             for _ in 0..2 {
