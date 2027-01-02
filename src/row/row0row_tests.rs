@@ -36,7 +36,7 @@ mod tests {
             row0ext::{ExternRead, RowExt},
             row0row::*,
             row0test::{Env, IndexSpec, SPACE, key1, t1_row},
-            row0types::{RecCopy, RowIndex, dfield_bytes},
+            row0types::{RecCopy, RowIndex, dfield_bytes, set_field},
         },
         srv::KeyFormat,
     };
@@ -183,6 +183,45 @@ mod tests {
             let n = rec.n_fields();
             let single = (0..n).map(|i| values.get(i).unwrap());
             assert_eq!(all, Vec::from_iter(single));
+        }
+    }
+
+    /// The entries made from a record of the clustered index are those made from
+    /// the row, also if its key has only the beginning of a column.
+    #[rstest]
+    #[tokio::test]
+    async fn entries_of_a_record(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+        #[values(None, Some(&b"0123456789abcdef"[..]), Some(&b""[..]))]
+        b: Option<&[u8]>,
+    ) {
+        let mut t = DictTable::new("db/t", SPACE, 3, DICT_TF_COMPACT);
+        t.id = 21;
+        for name in ["a", "b", "c"] {
+            t.add_col(name, DATA_VARCHAR as u32, 0, 20);
+        }
+        let mut env = Env::new(format).await;
+        let indexes: [IndexSpec<'_>; 4] = [
+            ("PRIMARY", DICT_CLUSTERED | DICT_UNIQUE, &[("a", 3)]),
+            ("a", 0, &[("a", 0)]),
+            ("b", 0, &[("b", 5), ("a", 0)]),
+            ("c", 0, &[("c", 0), ("b", 0)]),
+        ];
+        let t = env.create_table(t, &indexes).await;
+        let mut row = t.row_template();
+        set_field(&mut row.fields[0], Some(b"longer than the key"));
+        set_field(&mut row.fields[1], b);
+        set_field(&mut row.fields[2], Some(b"c"));
+        row_set_sys_col(&t, &mut row, DATA_TRX_ID, 0x1234);
+        row_set_sys_col(&t, &mut row, DATA_ROLL_PTR, 0x0000_8000_0006_0056);
+        let clust = row_build_index_entry(&row, None, t.clust()).unwrap();
+        let rec = RecCopy::from_tuple(&t.clust().def, &clust, 0).unwrap();
+        let values = t.clust().values(&rec).unwrap();
+        for index in &t.indexes[1..] {
+            let of_rec = row_build_index_entry_of_rec(&t, &values, index);
+            let of_row = row_build_index_entry(&row, None, index);
+            assert!(of_row.is_some());
+            assert_eq!(format!("{of_rec:?}"), format!("{of_row:?}"));
         }
     }
 

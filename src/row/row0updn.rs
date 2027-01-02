@@ -11,7 +11,7 @@
 //! inserts the new version. Secondary index entries whose ordering
 //! fields change are delete-marked and the new entries inserted.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::tests::test0rules::{Plant, is_planted};
@@ -50,7 +50,10 @@ use crate::{
         mtr0stop::Stop,
     },
     page::page0key::{page_rec_get_offsets, page_rec_whole_copy},
-    page::page0page::{page_is_comp, page_rec_get_heap_no},
+    page::page0page::{
+        page_has_lost_format, page_is_comp, page_rec_get_heap_no,
+        page_rec_is_user_rec,
+    },
     rem::rem0rec::rec_get_deleted_flag,
     row::{
         row0env::RowEnv,
@@ -61,8 +64,8 @@ use crate::{
             store_long_values,
         },
         row0row::{
-            row_build_index_entry, row_get_rec_trx_id, try_row_build,
-            try_search_index_entry,
+            row_build_index_entry, row_build_index_entry_of_rec,
+            row_get_rec_trx_id, try_row_build, try_search_index_entry,
         },
         row0trx::{ExtPrefixes, RowTrx, modify_rec, trx_handle},
         row0types::{RecCopy, RowIndex, RowTable},
@@ -566,18 +569,20 @@ async fn mark_sec(
     let row = node.row.as_ref().ok_or(DbErr::Corruption)?;
     let entry = row_build_index_entry(row, node.ext.as_ref(), index)
         .ok_or(DbErr::Corruption)?;
-    let r = fx.env.io.step(|io| mark_sec_step(io, rt, index, &entry));
-    let rec = r.await?.filter(|_| check_ref);
-    node.old_is_marked(rec);
+    let r =
+        fx.env.io.step(|io| mark_sec_step(io, rt, index, &entry, check_ref));
+    node.old_is_marked(r.await?);
     Ok(())
 }
 
-/// The mini-transaction of [`mark_sec`]. Returns the record that it has marked.
+/// The mini-transaction of [`mark_sec`]. Returns the record that it has marked,
+/// if `wants_rec`.
 fn mark_sec_step<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     index: &RowIndex,
     entry: &DTuple,
+    wants_rec: bool,
 ) -> Result<Option<RecCopy>, Stop> {
     let def = &index.def;
     let mut pcur = BtrPcur::new(def);
@@ -588,13 +593,20 @@ fn mark_sec_step<IO: BtrIo + ?Sized>(
         );
         return Ok(None);
     }
-    let rec = held_user_rec(io, index, &pcur)?.ok_or(DbErr::Corruption)?;
-    if rec.is_deleted() {
+    let p = io.held(pcur.page())?;
+    if !page_rec_is_user_rec(pcur.rec()) || page_has_lost_format(p, def) {
+        return Err(DbErr::Corruption.into());
+    }
+    if rec_get_deleted_flag(p, pcur.rec(), def.comp) {
         return Ok(None);
     }
+    let rec = match wants_rec {
+        true => held_user_rec(io, index, &pcur)?,
+        false => None,
+    };
     let thr: &mut Option<&mut dyn BtrTrx<_>> = &mut Some(rt);
     btr_cur_del_mark_set_sec_rec(io, 0, &pcur.btr_cur, def, true, thr)?;
-    Ok(Some(rec))
+    Ok(rec)
 }
 
 // Cascaded update nodes nest these futures (see `row0ins::BoxFut`): they
@@ -864,6 +876,7 @@ pub(crate) fn row_try_change(
     let offsets = page_rec_get_offsets(p, rec, def, usize::MAX).ok()?;
     if rec_get_deleted_flag(p, rec, def.comp)
         || offsets.any_extern()
+        || page_has_lost_format(p, def)
         || update.as_ref().is_some_and(|u| {
             row_upd_changes_field_size_or_external(def, &offsets, u)
         })
@@ -891,14 +904,6 @@ pub(crate) fn row_try_change(
         return None;
     }
     let fields: Vec<usize>;
-    // The entries of the other indexes are found with it.
-    let row = match update.is_none() && table.indexes.len() > 1 {
-        true => {
-            let rec = RecCopy::from_buf(p, rec, def).ok()?;
-            Some(try_row_build(table, &rec, None).ok()?.0)
-        }
-        false => None,
-    };
     let (op, cmpl_info) = match &update {
         None => (ModifyOp::DelMark, 0),
         Some(u) => {
@@ -940,35 +945,53 @@ pub(crate) fn row_try_change(
     // without its change, and the rollback finds none.
     let committed = mtr.commit_now().map(|_| ());
     drop(log_room);
+    // The entries of the other indexes are made from the copy.
+    let origin = whole.rec;
+    let of_copy = match whole.offsets {
+        Cow::Owned(offsets) => Some(offsets),
+        Cow::Borrowed(_) => None,
+    };
     let r = r.and(committed).and_then(|()| {
-        let Some(row) = row else { return Ok(None) };
-        let index_pos = try_mark_further(env, trx, table, &row)?;
-        let is_all = index_pos == table.indexes.len();
+        if update.is_some() || table.indexes.len() == 1 {
+            return Ok(None);
+        }
+        let offsets = of_copy.unwrap_or(offsets);
+        let rec = RecCopy { buf, origin, offsets };
+        let index_pos = try_mark_further(env, trx, table, &rec)?;
+        if index_pos == table.indexes.len() {
+            return Ok(None);
+        }
+        // The ordinary way goes on with the whole row.
+        let row = try_row_build(table, &rec, None);
+        let (row, _) = row.map_err(|_| DbErr::Corruption)?;
         let rest = Rest { index_pos, savept };
-        Ok((!is_all).then_some(RestOfDelete { row, rest }))
+        Ok(Some(RestOfDelete { row, rest }))
     });
     Some(r.map_err(|e| (e, savept)))
 }
 
 /// The part of [`row_try_change`] after the clustered index, for a delete of
-/// `row`. As in the ordinary way, each entry has a mini-transaction of its own.
-/// Returns the first index whose entry isn't marked, or the number of indexes.
+/// the row `rec`. As in the ordinary way, each entry has a mini-transaction of
+/// its own. Returns the first index whose entry isn't marked, or the number of
+/// indexes.
 fn try_mark_further(
     env: &RowEnv,
     trx: &Arc<Trx>,
     table: &Arc<RowTable>,
-    row: &DTuple,
+    rec: &RecCopy,
 ) -> Result<usize, DbErr> {
+    let values = table.clust().values(rec)?;
     let mut rt = RowTrx::new(trx, &env.sys, env.sys.lock_sys(), table);
     for (pos, index) in table.indexes.iter().enumerate().skip(1) {
         if index.is_dropped() {
             continue;
         }
         probe!(locked, NextIndex { pos });
-        let entry = row_build_index_entry(row, None, index)
+        let entry = row_build_index_entry_of_rec(table, &values, index)
             .ok_or(DbErr::Corruption)?;
-        let r =
-            env.io.try_step(|io| mark_sec_step(io, &mut rt, index, &entry));
+        let r = env
+            .io
+            .try_step(|io| mark_sec_step(io, &mut rt, index, &entry, false));
         match r {
             Some(Ok(_)) => {}
             Some(Err(e)) if e != DbErr::LockWait => return Err(e),

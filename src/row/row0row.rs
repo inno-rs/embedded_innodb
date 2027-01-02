@@ -21,6 +21,7 @@ use crate::{
     },
     row::{
         row0ext::{ExternRead, RowExt},
+        row0key::Values,
         row0types::{RecCopy, RowIndex, RowTable, dfield_bytes, set_field},
     },
     ut::ut0sync::Mutex,
@@ -122,6 +123,20 @@ pub(crate) fn row_set_index_entry_of<V: Deref<Target = [u8]>>(
         f.data = restore;
     }
     Some(())
+}
+
+/// [`row_build_index_entry`] for the row whose record in the clustered index
+/// has `values`, all of them in the record.
+pub(crate) fn row_build_index_entry_of_rec(
+    table: &RowTable,
+    values: &Values<'_>,
+    index: &RowIndex,
+) -> Option<DTuple> {
+    let mut entry = index.entry_template();
+    row_set_index_entry_of(index, &mut entry, |col_no| {
+        Some((values.get(table.clust_pos(col_no)?).ok()?, false))
+    })?;
+    Some(entry)
 }
 
 /// `row_build` (`ROW_COPY_DATA`): the row of a clustered index record,
