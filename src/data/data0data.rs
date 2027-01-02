@@ -114,6 +114,17 @@ impl DTuple {
         }
     }
 
+    /// The memory of the values.
+    pub(crate) fn room(&self) -> usize {
+        self.fields.iter().map(|f| f.data.capacity()).sum()
+    }
+
+    /// Whether a cursor makes its next key in the memory of this one. That of a
+    /// longer key is freed.
+    pub(crate) fn is_worth_keeping(&self) -> bool {
+        self.room() <= 256
+    }
+
     /// Sets the info bits of the tuple.
     ///
     /// # Arguments

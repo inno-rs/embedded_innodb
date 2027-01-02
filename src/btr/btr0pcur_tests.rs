@@ -41,7 +41,8 @@ mod tests {
             },
         },
         rem::rem0types::{
-            DICT_NORMALIZED, DICT_PREFIX_PAGES, DICT_TRUNCATED_PAGES, IndexDef,
+            DICT_NORMALIZED, DICT_PREFIX_PAGES, DICT_TRUNCATED_PAGES,
+            FieldDef, IndexDef,
         },
         tests::test0rules::{Plant, plant},
         tests::test0utils::{
@@ -96,6 +97,49 @@ mod tests {
     ) {
         let p = block(io.page(SPACE, pcur.page().page_no)).unwrap();
         pcur.go_to(step(p, pcur.rec()).unwrap());
+    }
+
+    /// A cursor that stores one position after the other does that in the same
+    /// memory, and the stored key is always right. A long key goes with the next
+    /// one, or when the cursor is closed.
+    #[rstest]
+    fn stored_keys_share_memory(#[values(false, true)] long_keys: bool) {
+        let format = DICT_NORMALIZED | DICT_PREFIX_PAGES;
+        let (io, mut index) = new_tree_of(true, 256, format);
+        if long_keys {
+            index.fields[0] = FieldDef::encoded(0);
+        }
+        let (mut io, index) = fill((io, index), 0..600);
+        let mut pcur = BtrPcur::new(&index);
+        let latch = BTR_SEARCH_LEAF;
+        block(pcur.open_at_index_side(&mut io, true, &index, latch)).unwrap();
+        let (mut before, mut largest) = (None, 0);
+        while block(pcur.move_to_next_user_rec(&mut io)).unwrap() {
+            // A copy of the cursor doesn't have the memory.
+            assert!(pcur.keys().0.is_none());
+            assert!(pcur.clone().keys().1.fields.is_empty());
+            pcur.store_position(&mut io, &index).unwrap();
+            let p = block(io.page(SPACE, pcur.page().page_no)).unwrap();
+            let right = page_rec_prefix_to_dtuple(p, pcur.rec(), &index, 1);
+            let right = right.unwrap();
+            let key = pcur.keys().0.unwrap();
+            assert_eq!(key.fields[0].data, right.fields[0].data);
+            assert_eq!(key.fields[0].len, right.fields[0].len);
+            // In the memory of the key before, unless that was long.
+            let place = key.fields.as_ptr();
+            assert!(before.is_none_or(|p| p == place));
+            // A short one grows to twice its size at most, or as needed.
+            assert!(key.room() <= right.room().max(512));
+            before = (key.room() <= 256).then_some(place);
+            largest = largest.max(key.room());
+            if key.room() > 2_000 {
+                let mut copy = pcur.clone();
+                copy.close();
+                assert_eq!(copy.keys().1.room(), 0);
+            }
+        }
+        block(io.commit()).unwrap();
+        assert_eq!(largest > 2_000, long_keys);
     }
 
     /// Forward and backward scans over all leaf pages, as the row layer

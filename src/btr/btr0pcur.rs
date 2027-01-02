@@ -35,7 +35,8 @@ use crate::{
     page::{
         page0cur::{PAGE_CUR_G, PAGE_CUR_L, PAGE_CUR_LE},
         page0key::{
-            page_rec_cmp, page_rec_get_offsets, page_rec_prefix_to_dtuple,
+            page_rec_cmp, page_rec_get_offsets, page_rec_prefix_into,
+            page_rec_prefix_to_dtuple,
         },
         page0page::{
             page_get_high_key, page_get_infimum_rec, page_get_n_recs,
@@ -45,7 +46,7 @@ use crate::{
         },
     },
     rem::{
-        rem0rec::{rec_copy_prefix_to_dtuple, rec_get_n_fields_old},
+        rem0rec::{rec_copy_prefix_into, rec_get_n_fields_old},
         rem0types::{DICT_UNIVERSAL, IndexDef},
     },
 };
@@ -92,10 +93,17 @@ const NO_CLOCK: ModifyClock = (0, u64::MAX);
 /// `modify_clock`).
 #[derive(Clone, Debug)]
 pub(crate) struct Stored {
-    /// The ordering prefix of the record, or `None` in an empty tree, or if
-    /// the page is `salvaged` and the record can't be parsed, or if it is
-    /// still missing ([`BtrPcur::needs_key`]).
+    place: StoredPlace,
+    /// [`BtrPcur::stored_key`].
     old_rec: Option<DTuple>,
+}
+
+/// A stored position without its key, which the cursor has.
+#[derive(Clone, Copy, Debug)]
+struct StoredPlace {
+    /// Not in an empty tree, or if the page is `salvaged` and the record can't
+    /// be parsed, or if the key is still missing ([`BtrPcur::needs_key`]).
+    has_key: bool,
     rel_pos: RelPos,
     page: PageId,
     modify_clock: ModifyClock,
@@ -134,7 +142,7 @@ fn skips_rows() -> bool {
 }
 
 /// `btr_pcur_t`: a persistent cursor.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct BtrPcur {
     /// The tree cursor.
     pub btr_cur: BtrCur,
@@ -145,7 +153,24 @@ pub struct BtrPcur {
     pub search_mode: usize,
     /// `pos_state`.
     pub pos_state: PosState,
-    stored: Option<Stored>,
+    stored: Option<StoredPlace>,
+    /// The ordering prefix of the stored record, if the position has a key.
+    /// Otherwise it is the one from before, and only its memory is of use, for
+    /// the next key: a scan stores one for each batch of rows.
+    key: DTuple,
+}
+
+impl Clone for BtrPcur {
+    fn clone(&self) -> Self {
+        BtrPcur {
+            btr_cur: self.btr_cur.clone(),
+            latch_mode: self.latch_mode,
+            search_mode: self.search_mode,
+            pos_state: self.pos_state,
+            stored: self.stored,
+            key: self.stored_key().cloned().unwrap_or_else(|| DTuple::new(0)),
+        }
+    }
 }
 
 impl BtrPcur {
@@ -158,7 +183,35 @@ impl BtrPcur {
             search_mode: PAGE_CUR_G,
             pos_state: PosState::NotPositioned,
             stored: None,
+            key: DTuple::new(0),
         }
+    }
+
+    /// The key of the stored position, if it has one.
+    fn stored_key(&self) -> Option<&DTuple> {
+        self.stored.is_some_and(|s| s.has_key).then_some(&self.key)
+    }
+
+    fn stored(&self) -> Option<Stored> {
+        let old_rec = self.stored_key().cloned();
+        self.stored.map(|place| Stored { place, old_rec })
+    }
+
+    /// Makes a key of `n` fields with `copy`, in the memory of the one before
+    /// unless that is long. `copy` changes nothing if it fails, and so the
+    /// stored position stays as it was.
+    fn make_key(
+        &mut self,
+        n: usize,
+        copy: impl FnOnce(&mut DTuple) -> Result<(), DbErr>,
+    ) -> Result<(), DbErr> {
+        if self.key.fields.len() == n && self.key.is_worth_keeping() {
+            return copy(&mut self.key);
+        }
+        let mut key = DTuple::new(n);
+        copy(&mut key)?;
+        self.key = key;
+        Ok(())
     }
 
     /// The page the cursor is on.
@@ -375,6 +428,9 @@ impl BtrPcur {
     /// `btr_pcur_close`.
     pub fn close(&mut self) {
         self.stored = None;
+        if !self.key.is_worth_keeping() {
+            self.key = DTuple::new(0);
+        }
         self.latch_mode = BTR_NO_LATCHES;
         self.pos_state = PosState::NotPositioned;
     }
@@ -712,8 +768,8 @@ impl BtrPcur {
         here.store_here(io, index)?;
         let mut cur = self.new_cur(index);
         let mode = self.latch_mode;
-        if let Some(key) = here.stored.and_then(|s| s.old_rec) {
-            btr_cur_try_search(io, index, &key, PAGE_CUR_L, mode, &mut cur)?;
+        if let Some(key) = here.stored_key() {
+            btr_cur_try_search(io, index, key, PAGE_CUR_L, mode, &mut cur)?;
         } else {
             // The last leaf, and it is empty.
             btr_cur_try_open_at_index_side(io, false, index, mode, &mut cur)?;
@@ -797,7 +853,7 @@ impl BtrPcur {
             return false;
         }
         self.stored.as_ref().is_some_and(|s| {
-            s.old_rec.is_some()
+            s.has_key
                 && s.page == self.btr_cur.page
                 && match s.rel_pos {
                     RelPos::Before => self.is_before_first_on_page(),
@@ -805,6 +861,12 @@ impl BtrPcur {
                     _ => false,
                 }
         })
+    }
+
+    /// The stored key, and the memory for the next one.
+    #[cfg(test)]
+    pub(crate) fn keys(&self) -> (Option<&DTuple>, &DTuple) {
+        (self.stored_key(), &self.key)
     }
 
     /// The page of a position on a user record, and the clock that it still
@@ -828,8 +890,8 @@ impl BtrPcur {
         modify_clock: ModifyClock,
     ) {
         debug_assert!(self.is_on_user_rec());
-        self.stored = Some(Stored {
-            old_rec: None,
+        self.stored = Some(StoredPlace {
+            has_key: false,
             rel_pos: RelPos::On,
             page: self.btr_cur.page,
             modify_clock,
@@ -841,7 +903,7 @@ impl BtrPcur {
     /// key is still missing.
     pub(crate) fn needs_key(&self) -> bool {
         self.stored.as_ref().is_some_and(|s| {
-            s.old_rec.is_none() && s.rel_pos == RelPos::On && !s.salvaged
+            !s.has_key && s.rel_pos == RelPos::On && !s.salvaged
         })
     }
 
@@ -855,9 +917,9 @@ impl BtrPcur {
     ) -> Result<(), DbErr> {
         debug_assert!(self.needs_key());
         let n = index.n_unique_in_tree();
-        let key = rec_copy_prefix_to_dtuple(b, rec, index, n)?;
+        self.make_key(n, |key| rec_copy_prefix_into(b, rec, index, key))?;
         if let Some(s) = &mut self.stored {
-            s.old_rec = Some(key);
+            s.has_key = true;
         }
         Ok(())
     }
@@ -876,9 +938,9 @@ impl BtrPcur {
         if page_get_n_recs(p) == 0 && !salvaged {
             // An empty leaf in the prefix format: before its high key.
             if page_has_prefixes(p) && page_get_high_key(p).is_some() {
-                let old_rec = btr_page_high_key(p, index)?;
-                self.stored = Some(Stored {
-                    old_rec: Some(old_rec),
+                self.key = btr_page_high_key(p, index)?;
+                self.stored = Some(StoredPlace {
+                    has_key: true,
                     rel_pos: RelPos::Before,
                     page,
                     modify_clock,
@@ -901,8 +963,8 @@ impl BtrPcur {
                 RelPos::BeforeFirstInTree
             };
             let modify_clock = (0, 0);
-            self.stored = Some(Stored {
-                old_rec: None,
+            self.stored = Some(StoredPlace {
+                has_key: false,
                 rel_pos,
                 page,
                 modify_clock,
@@ -925,13 +987,17 @@ impl BtrPcur {
         } else {
             index.n_unique_in_tree()
         };
-        let old_rec = if salvaged {
-            None
-        } else {
-            Some(page_rec_prefix_to_dtuple(p, rec, index, n)?)
-        };
-        self.stored =
-            Some(Stored { old_rec, rel_pos, page, modify_clock, salvaged });
+        let has_key = !salvaged;
+        if has_key {
+            self.make_key(n, |key| page_rec_prefix_into(p, rec, index, key))?;
+        }
+        self.stored = Some(StoredPlace {
+            has_key,
+            rel_pos,
+            page,
+            modify_clock,
+            salvaged,
+        });
         Ok(())
     }
 
@@ -1018,16 +1084,16 @@ impl BtrPcur {
         let old_mode = self.search_mode;
         match &place {
             Place::Here(true) => return Ok(None),
-            Place::Here(false) => return Ok(self.stored.clone()),
+            Place::Here(false) => return Ok(self.stored()),
             Place::Side(from_left) => {
-                let stored = self.stored.clone();
+                let stored = self.stored;
                 self.try_open_at_index_side(
                     io, *from_left, index, latch_mode,
                 )?;
                 self.stored = stored;
             }
             Place::Key(key, mode) => {
-                let old = self.stored.clone();
+                let old = self.stored();
                 self.try_open(io, index, key, *mode, latch_mode)?;
                 self.search_mode = old_mode;
                 let same = self.restored(io, index, place)?;
@@ -1036,12 +1102,16 @@ impl BtrPcur {
         }
         self.search_mode = old_mode;
         self.restored(io, index, place)?;
-        Ok(self.stored.clone())
+        Ok(self.stored())
     }
 
     /// Back to the position `old`, which the next restore has to search.
     pub(crate) fn store_again(&mut self, old: Stored) {
-        self.stored = Some(Stored { modify_clock: NO_CLOCK, ..old });
+        self.stored =
+            Some(StoredPlace { modify_clock: NO_CLOCK, ..old.place });
+        if let Some(key) = old.old_rec {
+            self.key = key;
+        }
     }
 
     /// Goes back to the stored position without a search, if it is still right,
@@ -1075,7 +1145,7 @@ impl BtrPcur {
             self.latch_mode = latch_mode;
             return Ok(Place::Here(rel_pos == RelPos::On));
         }
-        let old_rec = stored.old_rec.as_ref().ok_or(DbErr::Corruption)?;
+        let old_rec = self.stored_key().ok_or(DbErr::Corruption)?;
         // `buf_page_optimistic_get`: the same page, unchanged. It must not
         // wait: the page may have been freed and belong to another index by
         // now, in which the caller holds a page. Purge does.
@@ -1143,8 +1213,9 @@ impl BtrPcur {
             let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
             if page_rec_cmp(&old_rec, p, rec, &offsets) == 0 {
                 // Keep the stored record, with the new page and clock.
-                self.stored = Some(Stored {
-                    old_rec: Some(old_rec),
+                self.key = old_rec;
+                self.stored = Some(StoredPlace {
+                    has_key: true,
                     rel_pos: RelPos::On,
                     page,
                     modify_clock,
@@ -1154,8 +1225,9 @@ impl BtrPcur {
             }
         }
         if mode != PAGE_CUR_LE && !self.is_on_user_rec() {
-            self.stored = Some(Stored {
-                old_rec: Some(old_rec),
+            self.key = old_rec;
+            self.stored = Some(StoredPlace {
+                has_key: true,
                 rel_pos: match mode {
                     PAGE_CUR_L => RelPos::Before,
                     _ => RelPos::After,
@@ -1207,9 +1279,9 @@ impl BtrPcur {
         index: &IndexDef,
     ) -> Result<(), DbErr> {
         let n = index.n_unique_in_tree();
-        let old_rec = rec_copy_prefix_to_dtuple(b, rec, index, n)?;
-        self.stored = Some(Stored {
-            old_rec: Some(old_rec),
+        self.make_key(n, |key| rec_copy_prefix_into(b, rec, index, key))?;
+        self.stored = Some(StoredPlace {
+            has_key: true,
             rel_pos: RelPos::On,
             page: self.btr_cur.page,
             modify_clock: NO_CLOCK,
