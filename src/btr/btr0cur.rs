@@ -526,6 +526,10 @@ impl<'a> Aim<'a> {
             Aim::Key { tuple, key, mode, page_mode } => {
                 let mode = if h == 0 { *mode } else { *page_mode };
                 let key = key.as_ref();
+                #[cfg(test)]
+                if is_planted(Plant::UpperLimitForgotten) {
+                    (m.up_fields, m.up_bytes) = (0, 0);
+                }
                 let rec =
                     page_cur_search_with_key(p, index, tuple, key, mode, m)?;
                 let next =

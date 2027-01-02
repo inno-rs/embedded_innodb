@@ -30,7 +30,9 @@ pub(crate) mod tests {
         innodb::innodb0types::{DbErr, PageId},
         mtr::mtr0mtr::redo_verified_pages,
         page::{
-            page0cur::{PAGE_CUR_GE, PAGE_CUR_LE, page_cur_tuple_insert},
+            page0cur::{
+                PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE, page_cur_tuple_insert,
+            },
             page0key::page_rec_get_offsets,
             page0page::{
                 LowKey, PAGE_BTR_SEG_LEAF, PAGE_BTR_SEG_TOP, PAGE_DATA,
@@ -648,6 +650,80 @@ pub(crate) mod tests {
         assert_eq!(kv_rec_key(&p, &index, cur.rec), 3);
         assert_eq!(cur.low_match, 0);
         block(io.commit()).unwrap();
+    }
+
+    /// A search gives the match of the key with the records on both sides,
+    /// also if one of them is on the next page.
+    #[rstest]
+    fn the_match_with_both_limits(
+        #[values(
+            0,
+            DICT_NORMALIZED,
+            DICT_NORMALIZED | DICT_PREFIX_PAGES,
+            DICT_NORMALIZED | DICT_PREFIX_PAGES | DICT_TRUNCATED_PAGES
+        )]
+        format: u32,
+    ) {
+        use rand::{SeedableRng, seq::SliceRandom};
+        let (mut io, index) = if format & DICT_PREFIX_PAGES == 0 {
+            new_tree_of(true, 64, format)
+        } else {
+            let truncated = format & DICT_TRUNCATED_PAGES != 0;
+            new_prefix_tree_of(false, truncated, 64)
+        };
+        let n = 3000u32;
+        let mut keys: Vec<u32> = (0..n).map(|k| k * 3).collect();
+        keys.shuffle(&mut rand_chacha::ChaCha8Rng::seed_from_u64(7));
+        for k in keys {
+            tree_insert(&mut io, &index, k, Some(&val(k, 60))).unwrap();
+        }
+        assert!(height(&mut io, &index) >= 2);
+        let (mut n_at_end, mut n_up_at_end) = (0, 0);
+        for k in 0..3 * n {
+            for mode in [PAGE_CUR_L, PAGE_CUR_LE] {
+                let mut cur = BtrCur::for_index(&index);
+                let key = kv_key(&index, k);
+                let latch = BTR_SEARCH_LEAF;
+                block(btr_cur_search_to_nth_level(
+                    &mut io, &index, 0, &key, mode, latch, &mut cur,
+                ))
+                .unwrap();
+                let p = io.held(cur.page).unwrap().to_vec();
+                block(io.commit()).unwrap();
+                let equal = k % 3 == 0;
+                let low = match mode {
+                    PAGE_CUR_L if equal => k.checked_sub(3),
+                    _ => Some(k - k % 3),
+                };
+                let up = low.map_or(0, |low| low + 3);
+                let matched = |other: Option<u32>| match other {
+                    Some(other) if other == k => (1, 0),
+                    Some(other) => {
+                        (0, (k ^ other).leading_zeros() as usize / 8)
+                    }
+                    None => (0, 0),
+                };
+                let case = format!("{k} {mode}");
+                let got = (cur.low_match, cur.low_bytes);
+                assert_eq!(got, matched(low), "{case}");
+                let up = (up < 3 * n).then_some(up);
+                let next = page_rec_get_next(&p, cur.rec).unwrap();
+                let at_end = page_rec_is_supremum(next) && up.is_some();
+                n_at_end += u32::from(at_end);
+                n_up_at_end += u32::from(at_end && cur.up_match == 1);
+                let got = (cur.up_match, cur.up_bytes);
+                if at_end && format & DICT_TRUNCATED_PAGES != 0 {
+                    // The high key can be shorter than the next key.
+                    assert!(got <= matched(up), "{case}");
+                } else {
+                    assert_eq!(got, matched(up), "{case}");
+                }
+            }
+        }
+        assert!(n_at_end > 20);
+        if format & DICT_TRUNCATED_PAGES == 0 {
+            assert!(n_up_at_end > 5);
+        }
     }
 
     /// Sequential inserts split at the insert point (FSP_UP), so the

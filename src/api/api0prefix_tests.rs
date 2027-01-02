@@ -39,7 +39,7 @@ use crate::{
     srv::{KeyFormat, PageFormat, PageSplit, Srv, SrvConfig},
     tests::{
         test0pool::pool_from_env,
-        test0rules::{Plant, plant},
+        test0rules::{Plant, finds, plant},
     },
     trx::trx0sys::{TRX_SYS_PAGE_NO, TrxSysHeader},
 };
@@ -1356,4 +1356,51 @@ async fn rows_change_in_a_truncated_tree(
     let e = start_split(dir.path(), PageFormat::Truncated, split).await;
     assert_eq!(rows_of(&e).await, want);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A row with the key of another one in a unique secondary index, and with a
+/// smaller primary key, belongs before it. If the other one is the first of its
+/// leaf, the search ends on the leaf before, and only the page above has shown
+/// that there can be a duplicate.
+async fn a_duplicate_on_the_next_leaf(page: PageFormat, key: KeyFormat) {
+    const N: u32 = 1500;
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path(), page, key).await;
+    let mut s = schema("db/t", TblFmt::Compact);
+    let mut unique = s.add_index("k").unwrap();
+    unique.add_col("k", 100).unwrap();
+    unique.set_unique();
+    create(&e, &s).await.unwrap();
+    let k = |i: u32| [&[7; 40][..], &i.to_be_bytes()].concat();
+    for i in 0..N {
+        insert(&e, "db/t", N + i, &k(2 * i), 0).await.unwrap();
+    }
+    for i in 0..N {
+        let r = insert(&e, "db/t", i, &k(2 * i), 0).await;
+        let code = r.unwrap_err().code();
+        assert_eq!(code, DbErr::DuplicateKey, "{i}");
+        insert(&e, "db/t", i, &k(2 * i + 1), 0).await.unwrap();
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicates_on_the_next_leaf(
+    #[values(
+        (PageFormat::Plain, KeyFormat::Typed),
+        (PageFormat::Plain, KeyFormat::Normalized),
+        (PageFormat::Prefix, KeyFormat::Normalized),
+        (PageFormat::Truncated, KeyFormat::Normalized)
+    )]
+    (page, key): (PageFormat, KeyFormat),
+) {
+    a_duplicate_on_the_next_leaf(page, key).await;
+}
+
+#[test]
+fn a_forgotten_match_lets_a_duplicate_in() {
+    finds(Plant::UpperLimitForgotten, || {
+        a_duplicate_on_the_next_leaf(PageFormat::Plain, KeyFormat::Normalized)
+    });
 }
