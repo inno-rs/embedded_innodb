@@ -28,7 +28,7 @@ use crate::{
         rem0cmp::{cmp_dtuple_rec, cmp_rec_rec},
         rem0rec::{
             REC_INFO_MIN_REC_FLAG, REC_NODE_PTR_SIZE, RecMemory, RecOffsets,
-            RecSizes, rec_copy_left_out, rec_copy_prefix_to_dtuple,
+            RecSizes, rec_copy_left_out, rec_copy_prefix_into,
             rec_get_info_bits, rec_get_node_ptr_child, rec_get_offsets_in,
             rec_get_offsets_left_out, rec_get_sizes, rec_size_left_out,
         },
@@ -317,10 +317,23 @@ pub fn page_rec_prefix_to_dtuple(
     index: &IndexDef,
     n_fields: usize,
 ) -> Result<DTuple, DbErr> {
+    let mut tuple = DTuple::new(n_fields);
+    page_rec_prefix_into(p, rec, index, &mut tuple)?;
+    Ok(tuple)
+}
+
+/// [`rec_copy_prefix_into`] for the record `rec` of `p`.
+#[inline]
+pub(crate) fn page_rec_prefix_into(
+    p: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    tuple: &mut DTuple,
+) -> Result<(), DbErr> {
     if page_left_out(p).is_empty() {
-        return rec_copy_prefix_to_dtuple(p, rec, index, n_fields);
+        return rec_copy_prefix_into(p, rec, index, tuple);
     }
-    let offsets = page_rec_get_offsets(p, rec, index, n_fields)?;
+    let offsets = page_rec_get_offsets(p, rec, index, tuple.fields.len())?;
     let (buf, origin, _) = page_rec_to_owned(p, rec, offsets)?;
-    rec_copy_prefix_to_dtuple(&buf, origin, index, n_fields)
+    rec_copy_prefix_into(&buf, origin, index, tuple)
 }

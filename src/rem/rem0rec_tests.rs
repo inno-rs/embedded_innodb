@@ -264,6 +264,32 @@ mod tests {
         }
     }
 
+    /// A tuple that is filled again has nothing of the record before.
+    #[rstest]
+    fn a_prefix_is_copied_into_an_old_tuple(
+        #[values(false, true)] comp: bool,
+    ) {
+        let index = kv_index(comp);
+        let mut t = DTuple::new(2);
+        let values =
+            [Some(300), None, Some(3), Some(0), None, Some(40), Some(5)];
+        for (key, len) in values.into_iter().enumerate() {
+            let val = len.map(|l| vec![key as u8; l]);
+            let row = kv_tuple(&index, key as u32, val.as_deref());
+            let (b, rec) = convert(&index, &row);
+            (t.info_bits, t.n_fields_cmp) = (key, 1);
+            t.fields[1].ext = true;
+            rec_copy_prefix_into(&b, rec, &index, &mut t).unwrap();
+            let new = rec_copy_prefix_to_dtuple(&b, rec, &index, 2).unwrap();
+            assert_eq!(format!("{t:?}"), format!("{new:?}"));
+            assert_eq!(t.fields[1].data, val.unwrap_or_default());
+            // Too short for the header.
+            let r = rec_copy_prefix_into(&[0; 3], 2, &index, &mut t);
+            assert!(r.is_err());
+            assert_eq!(format!("{t:?}"), format!("{new:?}"));
+        }
+    }
+
     #[test]
     fn offsets_reject_garbage() {
         let index = kv_index(true);

@@ -1374,17 +1374,32 @@ pub fn rec_copy_prefix_to_dtuple(
     index: &IndexDef,
     n_fields: usize,
 ) -> Result<DTuple, DbErr> {
+    let mut tuple = DTuple::new(n_fields);
+    rec_copy_prefix_into(b, rec, index, &mut tuple)?;
+    Ok(tuple)
+}
+
+/// The same for as many fields as `tuple` has, in the memory of the values that
+/// it had before. An error leaves `tuple` as it was.
+pub(crate) fn rec_copy_prefix_into(
+    b: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    tuple: &mut DTuple,
+) -> Result<(), DbErr> {
+    let n_fields = tuple.fields.len();
     let offsets = rec_get_offsets(b, rec, index, n_fields)?;
     if offsets.n_fields() < n_fields {
         return Err(DbErr::Corruption);
     }
-    let mut tuple = DTuple::new(n_fields);
     tuple.info_bits = rec_get_info_bits(b, rec, index.comp) as usize;
+    (tuple.n_fields, tuple.n_fields_cmp) = (n_fields, n_fields);
     // dict_index_copy_types: a universal index (the insert buffer tree)
     // has every field typed DATA_BINARY (dtuple_set_types_binary).
     let universal = index.type_ & crate::rem::rem0types::DICT_UNIVERSAL != 0;
     for i in 0..n_fields {
         let f = &mut tuple.fields[i];
+        f.ext = false;
         if universal {
             f.dtype = crate::data::data0types::DType {
                 m_type: crate::data::data0types::DATA_BINARY as u16,
@@ -1398,16 +1413,17 @@ pub fn rec_copy_prefix_to_dtuple(
         }
         match rec_get_nth_field(b, rec, &offsets, i) {
             Some(data) => {
-                f.data = data.to_vec();
+                f.data.clear();
+                f.data.extend_from_slice(data);
                 f.len = data.len();
             }
             None => {
-                f.data = Vec::new();
+                f.data.clear();
                 f.len = UNIV_SQL_NULL;
             }
         }
     }
-    Ok(tuple)
+    Ok(())
 }
 
 /// `rec_copy_prefix_to_buf`: copies the header and the first `n_fields`
