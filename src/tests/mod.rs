@@ -88,6 +88,13 @@ pub mod test0machine;
 #[cfg(all(test, target_os = "linux"))]
 mod test0sim_engine;
 
+/// How many updates have changed a row and its entries in other indexes
+/// without waiting. For `harness`.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-hooks"))]
+pub static UPDATES_WITHOUT_WAITING: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Random transactions with DDL on it.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod test0sim_ddl;

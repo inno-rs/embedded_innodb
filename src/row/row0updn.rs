@@ -987,6 +987,11 @@ pub(crate) fn row_try_change(
         let rec = RecCopy { buf, origin, offsets };
         let Some(left) = try_change_further(env, trx, table, &rec, new)?
         else {
+            #[cfg(any(test, feature = "test-hooks"))]
+            if new.is_some() {
+                crate::tests::UPDATES_WITHOUT_WAITING
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return Ok(None);
         };
         // The ordinary way goes on with the whole row.
