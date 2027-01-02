@@ -484,6 +484,8 @@ pub enum Plant {
     MergeRightOpensGap,
     /// A page is discarded with its locks.
     DiscardOpensGap,
+    /// A search forgets the match with the upper limit on the pages above.
+    UpperLimitForgotten,
 }
 
 thread_local! {
