@@ -641,10 +641,7 @@ impl Fil {
             .backend
             .open(name.into(), CreateMode::OsFileOpen)
             .await
-            .map_err(|e| {
-                error!("{e}");
-                DbErr::from(e)
-            })?;
+            .map_err(DbErr::from)?;
         let bytes = file.size().await.map_err(DbErr::from)?;
 
         let mut nodes = space.nodes();
@@ -1090,7 +1087,7 @@ impl Fil {
         let now = Instant::now();
         let mut last = self.disk_full_reported.lock().unwrap();
         if last.is_some_and(|t| now - t < DISK_FULL_REPORTED_EVERY) {
-            return e.into();
+            return e.code();
         }
         *last = Some(now);
         e.report("a page can't be written")
@@ -1261,7 +1258,7 @@ impl Fil {
             .await
             .map_err(|e| {
                 error!("cannot create single-table space: {e}");
-                DbErr::from(e)
+                e.code()
             })?;
 
         let space_id = if space_id == SYS_TABLESPACE as SpaceId {
@@ -1289,7 +1286,7 @@ impl Fil {
             if let Err(e2) = self.backend.delete(path.clone().into()).await {
                 warn!("cannot remove {path}: {e2}");
             }
-            return Err(DbErr::from(e));
+            return Err(e.code());
         }
         drop(file);
 
@@ -1744,7 +1741,7 @@ impl Fil {
                     warn!("cannot open tablespace {path}: {e}");
                     return match e.kind {
                         OsErrorKind::NotFound => Ok(None),
-                        _ => Err(e.into()),
+                        _ => Err(e.code()),
                     };
                 }
             };
@@ -1759,7 +1756,7 @@ impl Fil {
             Ok(p) => p,
             Err(e) => {
                 warn!("cannot read {path}: {e}");
-                return Err(e.into());
+                return Err(e.code());
             }
         };
         let Some(id) = crate::fsp::fsp0fsp::fsp_header_get_space_id(&page)
