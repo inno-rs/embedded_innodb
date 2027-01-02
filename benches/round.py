@@ -73,7 +73,8 @@ DELETE_THREADS = [1, 8, 32]
 DRIVERS = ["ycsb.c", "tpcc.c", "workload.h"]
 # The kinds of points whose programs print lines `RESULT`: operations.rs, and
 # key_formats.rs for the last one.
-OPERATIONS = ("resize", "tables", "recovery", "insert", "keys")
+OPERATIONS = ("resize", "tables", "recovery", "insert", "keys", "past",
+              "history")
 # Steps that measure times and memory, and what the report says about them.
 MEASURES = {
     "resize": "The operations are those that ran during a part of the time, "
@@ -83,6 +84,12 @@ MEASURES = {
               "buffer pool of 256 MB.",
     "recovery": "Milliseconds: more is slower. The difference is the median "
                 "of the differences within a round.",
+    "past": "Times of one thread, with everything in memory: a scan of all "
+            "rows as they are now and as they were before their changes, and "
+            "the opening of a view after many more commits. Each run has "
+            "several, and the median of them counts.",
+    "history": "Threads update random rows of 1 KB, each in a transaction. "
+               "`longest_history` are undo logs that weren't purged yet.",
     "scan": "One thread scans a table by primary key, forwards, with rows of "
             "1 KB and everything in the buffer pool. Each other line changes "
             "one thing. `mb_s` are the bytes of the columns that the scan "
@@ -136,8 +143,11 @@ MEASURES = {
 # These need a real disk.
 ON_DISK = ("fsync", "tables", "recovery", "scan", "ahead", "io",
            "writes", "keys")
-# These only run if --steps names them: #486 is on hold, and core takes hours.
-ON_HOLD = ("tables", "core")
+# These only run if --steps names them: #486 is on hold, core takes hours, and
+# the others are for single pages of the book (#828).
+ON_HOLD = ("tables", "core", "readers", "past", "history", "builds", "pools")
+# The report has the lowest and the highest value of these, too.
+RANGES = ("core", "readers", "past", "history", "builds", "pools")
 # Seconds that a run takes in addition to its warm-up and its measurement.
 OVERHEAD = 4
 # More of them: three probes of the disk, and for the large files of cold runs
@@ -167,6 +177,9 @@ THREADS_750 = ("transactions, scans and tables", "dd435de9", None)
 TURNS = ("turns of statements", "08490b85", "a2e784e3")
 # The last version before the synchronous core (#1055).
 OLD_CORE = "41e33249"
+# Before a search of the clock ended with a full batch of changed pages.
+SHRINK = ("the end of a search", "65144ea6", None)
+HISTORY = ("purge without the segment's mutex", "2a62034d", None)
 
 OLD_SPLIT = {"INNODB_PAGE_FORMAT": "prefix", "INNODB_PAGE_SPLIT": "old"}
 NEW_SPLIT = {"INNODB_PAGE_FORMAT": "prefix", "INNODB_PAGE_SPLIT": "new"}
@@ -178,7 +191,7 @@ class Variant:
     def __init__(self, name, commit=None, env=None, c106=False, args=(),
                  profile="release", library=None):
         # How the C library is built that the C programs are linked with:
-        # "plain" or "profile". See build_library.
+        # "release", "plain" or "profile". See build_library.
         self.library = library
         self.name, self.commit, self.env = name, commit, env or {}
         self.args = args  # added to those of the point
@@ -312,7 +325,7 @@ def step_resize(a):
     """Buffer pool resize (#371)"""
     small, *large = (8, 16, 32) if a.tiny else (512, 1024, 2048, 4096)
     # The rows fill the largest pool.
-    return [Point("resize", "resize", [Variant("default")], 8,
+    return [Point("resize", "resize", pair(SHRINK), 8,
                   [large[-1], 8, a.seconds, small, *large], data="resize")]
 
 
@@ -327,7 +340,7 @@ def step_recovery(a):
     """Recovery after a crash (#366)"""
     mb, logs, small = (32, (8,), 8) if a.tiny else (512, (64, 256, 1024), 32)
     return [Point("recovery", f"{log} MB of log, {what} pages written",
-                  pair(RECOVERY), 1, [mb, log, pool],
+                  [*pair(RECOVERY), Variant("now")], 1, [mb, log, pool],
                   data=f"crash-{log}-{pool}", disk=True)
             for log in logs for pool, what in ((small, "most"), (2048, "no"))]
 
@@ -560,6 +573,52 @@ def step_core(a):
         for pool, t in ((512, 1), *((5, t) for t in some))]
 
 
+def step_readers(a):
+    """Readers without a shared lock (#750)"""
+    v = [Variant("before", "fac409ba"), Variant("ideas 1 and 2", "52337e1c"),
+         Variant("all three", "ae099d75"), Variant("now")]
+    return [ycsb("c", t, v) for t in ((1, 64) if a.tiny else (1, 4, 8, 16))]
+
+
+def step_past(a):
+    """Reading old versions (#289)"""
+    n = (100, 3, 100) if a.tiny else (8000, 25, 200_000)
+    return [Point("past", "{} rows, {} changes, {} commits".format(*n),
+                  [Variant("default")], 1, n)]
+
+
+def step_history(a):
+    """The history that purge leaves (#901)"""
+    return [Point("history", f"{t:2} thread(s)", pair(HISTORY), t,
+                  [t, 1 if a.tiny else 8]) for t in (1, 8, 32)]
+
+
+def step_builds(a):
+    """Builds of the library, and the hash index of 1.0.6 (#901)"""
+    v = [Variant("release", library="release"),
+         Variant("release-lto", library="plain"),
+         Variant("1.0.6", c106=True, library="plain"),
+         Variant("1.0.6, no hash index", c106=True, library="plain",
+                 env={"C106_NO_AHI": "1"})]
+    n = 1000 if a.tiny else 1_000_000
+    return [Point("search", f"search, {key} key", v, 1, [key, n],
+                  {"WL_BUFFER_POOL_MB": "512"}) for key in ("closest", "exact")
+            ] + [Point("perf1", "ib_perf1", v, 1,
+                       ["--ib-buffer-pool-size", 512, "--threads", 1,
+                        "--rows", a.perf1_rows])]
+
+
+def step_pools(a):
+    """The three ways to find a page (#283)"""
+    v = [Variant(p, env={"INNODB_POOL_IMPL": p, "INNODB_POOL_EVICTION": "lru"})
+         for p in ("hash", "vmcache", "array")]
+    points = [ycsb(w, t, v, pool, f"pool of {pool} MB: ")
+              for w in "ace" for t in (1, 8) for pool in (1024, 32)]
+    for p in points:
+        p.rounds = 3
+    return points
+
+
 STEPS = {
     "headers": step_headers,
     "segments": step_segments,
@@ -581,6 +640,11 @@ STEPS = {
     "keys": step_keys,
     "final": step_final,
     "core": step_core,
+    "readers": step_readers,
+    "past": step_past,
+    "history": step_history,
+    "builds": step_builds,
+    "pools": step_pools,
 }
 
 
@@ -727,14 +791,15 @@ LEARN.append(["tpcc", "--txns", 20_000])
 
 
 def build_library(a, v):
-    """The programs ycsb, tpcc and ib_perf1, linked with the C library of a
-    version of this engine, or with 1.0.6. Returns their directory. The C
+    """The programs ycsb, tpcc, search and ib_perf1, linked with the C library
+    of a version of this engine, or with 1.0.6. Returns their directory. The C
     programs are the same, but not the innodb.h. All libraries are built in
     the same directory, because its name can change the order of the code, and
     so the speed."""
     c, tests = ROOT / "capi/ctest/c", ORACLE / "tests"
     key = hashlib.sha256(inspect.getsource(build_library).encode())
-    for f in [c / f for f in (*DRIVERS, "ahi.c")] + [HERE / "perf1_times.c"]:
+    for f in [c / f for f in (*DRIVERS, "ahi.c")] + [
+            HERE / f for f in ("perf1_times.c", "search.c")]:
         key.update(f.read_bytes())
     version = "1.0.6" if v.c106 else v.commit or a.head
     out = a.out / "programs" / f"{version}-{v.library}-{key.hexdigest()[:12]}"
@@ -770,8 +835,8 @@ int main(int n, char **args)
 
         to.mkdir(parents=True, exist_ok=True)
         more = [c / "ahi.c"] if v.c106 else []
-        for name in ("ycsb", "tpcc"):
-            cc(name, "gnu99", [c / f"{name}.c", main, *more], "-I", c,
+        for name, where in (("ycsb", c), ("tpcc", c), ("search", HERE)):
+            cc(name, "gnu99", [where / f"{name}.c", main, *more], "-I", c,
                f"-DRUN={name}_run")
         cc("ib_perf1", "gnu89", [tests / "ib_perf1.c", tests / "test0aux.c",
                                  HERE / "perf1_times.c", *more],
@@ -798,10 +863,11 @@ int main(int n, char **args)
                            check=True)
             (built,) = target.glob("use/*/release-lto/libinnodb.a")
         else:
-            subprocess.run(["cargo", "build", "--profile", "release-lto",
+            profile = "release" if v.library == "release" else "release-lto"
+            subprocess.run(["cargo", "build", "--profile", profile,
                             "-p", "innodb-capi", "--target-dir", target],
                            cwd=src, check=True)
-            built = target / "release-lto/libinnodb.a"
+            built = target / profile / "libinnodb.a"
         link(out, src / "capi/include", built)
         return out
     flags = []
@@ -1115,6 +1181,8 @@ def run_library(a, exe, point, v, files):
         last = "CHECKED"
         args = ["run", "--warehouses", a.warehouses, "--threads", threads,
                 "--check", 1, *args]
+    elif point.kind == "search":  # the same CPU
+        last, where = "throughput", str(sorted(cores())[-1])
     else:
         last = "CPU time"
         args = ["run", "--records", a.records, "--threads", threads, *args]
@@ -1152,6 +1220,8 @@ def run_library(a, exe, point, v, files):
             took = max(e for _, e in times) - min(b for b, _ in times)
             results.append((threads, threads * args[-1] / took, f", {part}"))
         return results
+    if point.kind == "search":
+        return [(threads, number(r"throughput : (\d+)", out), "")]
     per_s = (number(r"tpmTOTAL +: ([\d.]+)", out) / 60
              if point.kind == "tpcc" else
              number(r"throughput +: (\d+)", out))
@@ -1193,8 +1263,8 @@ def run(a, exe, point, v, files):
             cmds, args = args[:1], args[1:]
         elif point.kind == "keys":
             cmds, args = ["run"], [*args, a.seconds / 2]
-        else:
-            cmds = ["resize"]
+        else:  # the command has the name of the kind
+            cmds = [point.kind]
         out = "".join(command(a, exe, [c, files, *args], point.threads, env,
                               limit) for c in cmds)
         check_backend(v, out)
@@ -1447,8 +1517,8 @@ def plan(a):
             n += len(p.variants) * rounds
             if p.kind == "split_cost" and p.args[-1] == "delete":
                 each = 6
-            elif name == "core":  # with a second for the calm
-                each = {"ycsb": 3, "tpcc": 11, "perf1": 2}[p.kind]
+            elif name in ("core", "builds"):  # with a second for the calm
+                each = {"ycsb": 3, "tpcc": 11, "perf1": 2, "search": 4}[p.kind]
             elif p.kind == "perf1":
                 each = 11
             elif p.kind == "split_cost":
@@ -1457,6 +1527,10 @@ def plan(a):
                 each = 2 * a.seconds
             elif p.kind == "resize":
                 each = 40 + 6 * a.seconds
+            elif p.kind == "past":
+                each = 30
+            elif p.kind == "history":
+                each = 3 + p.args[1]
             elif p.kind == "tables":
                 each = PER_TABLE * p.args[0]
             elif p.kind == "recovery":
@@ -1522,7 +1596,8 @@ def check(a):
             missing.append(f"the commit {c} in the history of HEAD")
     if ("capi" in a.steps and not (
             ROOT / "oracle/innodb-c/embedded_innodb/CMakeLists.txt").exists()
-            or "core" in a.steps and not (ORACLE / "CMakeLists.txt").exists()):
+            or {"core", "builds"} & set(a.steps)
+            and not (ORACLE / "CMakeLists.txt").exists()):
         missing.append("the original library: git submodule update --init "
                        "oracle/innodb-c/embedded_innodb")
     if set(WAITS) & set(a.steps) and shutil.which("patch"):
@@ -1635,7 +1710,7 @@ def report(a):
                     == (point, variant, threads)}
 
         def num(x):
-            if x < 100 and (name in MEASURES or name == "core"):
+            if x < 100 and (name in MEASURES or name in RANGES):
                 return f"{x:.3g}"
             return f"{x:,.0f}".replace(",", " ")
 
@@ -1643,7 +1718,7 @@ def report(a):
             x = sorted(x)
             text = num(statistics.median(x)) if x else ""
             return (f"{text} ({num(x[0])} to {num(x[-1])})"
-                    if x and name == "core" else text)
+                    if x and name in RANGES else text)
 
         # The numbers in MEASURES stay in the order of the program.
         threads = list(dict.fromkeys(r["threads"] for r in ok))
@@ -1655,7 +1730,7 @@ def report(a):
                 row = [p]
                 for t in threads:
                     v = [x for o in order for x in get(p, o, t).values()]
-                    row.append(num(statistics.median(v)) if v else "")
+                    row.append(cell(v))
                 rows.append(row)
             print(MEASURES.get(name, "Operations per second by the number of "
                                "threads. TPC-C: new orders per minute.")
@@ -1818,7 +1893,9 @@ def main():
                         "`--profile release-lto`, and with "
                         "`capi/build-with-profile.sh`. 1.0.6 with `-O2`, and "
                         "with `-O3 -flto` and a profile of the same work."
-                        if "core" in a.steps else ""),
+                        if "core" in a.steps else "")
+                     + (" In the step `builds`: as the columns say, and 1.0.6 "
+                        "with `-O2`." if "builds" in a.steps else ""),
             "Method": ("**A test of the script: the numbers mean nothing.** "
                        if a.tiny else "")
                       + f"`benches/round.py`, {a.rounds} rounds. YCSB: "
