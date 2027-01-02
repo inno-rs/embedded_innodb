@@ -406,7 +406,9 @@ impl RowPurge for PurgeRows {
             let undo = trx_undo_rec_parse(&rec.rec, 1)?;
             let key = undo.row_ref[0].data.unwrap()[0];
             let mut rows = self.0.rows.lock().await;
-            if rows[&key].roll_ptr == rec.roll_ptr.to_u64() {
+            // Only the purge of its last delete removes a row.
+            let row = rows.get(&key).expect(WRONG_ORDER);
+            if row.roll_ptr == rec.roll_ptr.to_u64() {
                 rows.remove(&key);
             }
         }
