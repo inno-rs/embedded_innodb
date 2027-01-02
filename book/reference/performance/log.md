@@ -10,6 +10,64 @@ numbers can't be compared with these.
 
 ---
 
+## 2027-01-01 — Changes with several indexes (#901)
+
+**What was measured:** the time of an insert, a delete and an update in a table with one to three indexes, before and after four changes, and in InnoDB 1.0.6
+([issue #901](https://github.com/inno-rs/inno-rs/issues/901)).
+**Commit:** 746864c3 before and 68cb39cd after. Later commits, such as those that make a commit cheaper, aren't in these numbers. The four changes are b454bf93 (an insert puts its entries into the other indexes without waiting), 56261188 (a delete marks them in the same way),
+591c5a43 (a delete makes these entries directly from the record) and b2aa277a (an update changes them without waiting, too). Other commits lie between the two as well, for example in the C layer and in the log.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files in memory (`/dev/shm`), 4 processors for the program, nothing else running.
+**Build:** this engine with `--profile release-lto`, and with a profile from YCSB A, D, E and F. 1.0.6 with gcc 15.2 and `-O2`, and with `-O3 -flto` and a profile from the same four kinds of YCSB, always with its atomics.
+**Method:** a C program with one thread changes one row in each transaction, through the C interface. An update and a delete first find the row by its primary key and lock it. The table has 100 000 rows of 10 columns of 4 bytes.
+The first index is the primary key, and each other index has one column. Their values are scattered, but the rows are inserted, deleted and updated in the order of the primary key. After 2 000 transactions of warm-up, 30 000 are
+measured. The pool has 512 MB, so everything is in memory, and `flush_log_at_trx_commit` is 0. All programs took turns. 1.0.6 ran with its adaptive hash index, which is its default, and without it. Each run read from the engine
+whether the index was on.
+
+Microseconds for one transaction without a profile, as median (lowest to highest) of 11 rounds. The last two columns compare this engine after the changes with 1.0.6:
+
+|Change|1.0.6|1.0.6, no hash index|before|after|after / 1.0.6|after / 1.0.6, no hash index|
+|---|---:|---:|---:|---:|---:|---:|
+| insert, 1 index | 5.13 (5.05 to 5.15) | 5.75 (5.70 to 5.77) | 6.05 (5.96 to 6.12) | 5.99 (5.90 to 6.18) | 1.17 | 1.04 |
+| insert, 2 indexes | 7.06 (7.02 to 7.11) | 7.68 (7.66 to 7.75) | 14.50 (14.40 to 14.64) | 9.95 (9.89 to 10.14) | 1.41 | 1.30 |
+| insert, 3 indexes | 9.11 (9.05 to 9.16) | 9.74 (9.66 to 9.77) | 18.48 (18.38 to 18.84) | 13.72 (13.62 to 13.82) | 1.51 | 1.41 |
+| delete, 1 index | 6.42 (6.38 to 6.49) | 6.84 (6.80 to 6.87) | 9.79 (9.70 to 9.90) | 9.66 (9.57 to 10.17) | 1.51 | 1.41 |
+| delete, 2 indexes | 7.86 (7.80 to 7.93) | 8.60 (8.55 to 8.65) | 17.92 (17.74 to 18.07) | 12.55 (12.36 to 12.72) | 1.60 | 1.46 |
+| delete, 3 indexes | 9.51 (9.45 to 9.55) | 10.34 (10.29 to 10.36) | 21.31 (20.96 to 21.78) | 15.22 (15.10 to 15.38) | 1.60 | 1.47 |
+| update of a column with an index, 2 indexes | 11.94 (11.87 to 12.21) | 12.47 (12.42 to 12.55) | 24.27 (23.87 to 24.58) | 17.10 (16.89 to 17.40) | 1.43 | 1.37 |
+| update of a column with an index, 3 indexes | 12.14 (12.10 to 12.18) | 12.71 (12.64 to 12.76) | 24.38 (24.12 to 24.70) | 17.17 (17.05 to 17.70) | 1.41 | 1.35 |
+| update of a column without an index, 1 index | 7.32 (7.30 to 7.36) | 7.90 (7.84 to 7.98) | 10.60 (10.43 to 10.82) | 10.40 (10.25 to 10.58) | 1.42 | 1.32 |
+| update of a column without an index, 2 indexes | 7.32 (7.28 to 7.39) | 7.91 (7.83 to 7.96) | 10.62 (10.41 to 10.88) | 10.42 (10.26 to 10.56) | 1.42 | 1.32 |
+| update of a column without an index, 3 indexes | 7.39 (7.35 to 7.50) | 7.97 (7.92 to 8.04) | 10.65 (10.54 to 10.84) | 10.39 (10.24 to 10.55) | 1.41 | 1.30 |
+
+The same with a profile on both sides, with only 3 rounds and without the state before:
+
+|Change|1.0.6|1.0.6, no hash index|this engine|compared with 1.0.6|with 1.0.6, no hash index|
+|---|---:|---:|---:|---:|---:|
+| insert, 1 index | 4.04 (4.02 to 4.11) | 4.57 (4.57 to 4.66) | 4.52 (4.51 to 4.52) | 1.12 | 0.99 |
+| insert, 2 indexes | 5.76 (5.75 to 5.77) | 6.38 (6.34 to 6.40) | 7.42 (7.41 to 7.42) | 1.29 | 1.16 |
+| insert, 3 indexes | 7.62 (7.61 to 7.64) | 8.25 (8.16 to 8.31) | 10.18 (10.14 to 10.19) | 1.34 | 1.23 |
+| delete, 1 index | 5.03 (5.00 to 5.06) | 5.38 (5.37 to 5.38) | 7.38 (7.36 to 7.40) | 1.47 | 1.37 |
+| delete, 2 indexes | 6.38 (6.38 to 6.39) | 7.04 (7.02 to 7.10) | 9.90 (9.89 to 9.91) | 1.55 | 1.41 |
+| delete, 3 indexes | 7.89 (7.86 to 7.96) | 8.71 (8.65 to 8.75) | 12.21 (12.17 to 12.28) | 1.55 | 1.40 |
+| update of a column with an index, 2 indexes | 9.83 (9.79 to 9.84) | 10.27 (10.26 to 10.29) | 12.85 (12.85 to 12.95) | 1.31 | 1.25 |
+| update of a column with an index, 3 indexes | 9.95 (9.95 to 9.98) | 10.50 (10.49 to 10.54) | 13.01 (12.96 to 13.16) | 1.31 | 1.24 |
+| update of a column without an index, 1 index | 5.50 (5.46 to 5.51) | 5.98 (5.89 to 5.99) | 7.68 (7.64 to 7.73) | 1.40 | 1.28 |
+| update of a column without an index, 2 indexes | 5.43 (5.39 to 5.45) | 5.91 (5.88 to 5.92) | 7.70 (7.67 to 7.73) | 1.42 | 1.30 |
+| update of a column without an index, 3 indexes | 5.52 (5.46 to 5.54) | 6.00 (5.96 to 6.04) | 7.68 (7.66 to 7.72) | 1.39 | 1.28 |
+
+- **With several indexes**, an insert takes 26 to 31 % less time than before, a delete 29 to 30 %, and an update of a column with an index 30 %. Before, such a change took the ordinary way through the runtime for all of its indexes.
+  Now it changes each index without waiting, and takes the ordinary way only if it has to wait for something.
+- **With one index**, and for an update of a column without an index, the medians are 1 to 2 % lower, but the ranges overlap.
+- **The second index** now costs an insert 4.0 microseconds instead of 8.4, without a profile. In 1.0.6 it is 1.9, so a further index still costs an insert about twice as much here.
+- **1.0.6 is still faster.** Without a profile, this engine takes 1.17 to 1.60 times as long, and with one 1.12 to 1.55 times. The largest difference is in deletes. Without the hash index of 1.0.6, it is 1.04 to 1.47 times and
+  0.99 to 1.41 times.
+- **The hash index** saves 1.0.6 between 4 and 11 % of the time in the first table, and between 4 and 12 % in the second. At least 92 % of its searches by the primary key go through it. Searches in the other indexes do so mostly for a delete, and hardly ever for an
+  insert or an update. This engine has no such index, because it is out of the scope of the port.
+- **Three indexes and an update** are nearly the same work as two, because only the column of the second index changes.
+
+**Not measured:** several threads, unique indexes besides the primary key, longer rows, pages that aren't in memory, and how much each of the four changes saves by itself. A table with a second unique index still takes the
+ordinary way for an insert, and so does an update that changes a column of a unique index or the size of the row.
+
 ## 2027-01-01 — TPC-C with one thread, part by part (#901)
 
 **What was measured:** the time of TPC-C with one thread in this engine and in InnoDB 1.0.6, which is faster, what each kind of transaction costs, and how much a profile helps
