@@ -30,6 +30,7 @@ use crate::tests::test0missing::{self, none_at_each_page};
 use crate::{
     btr::btr0io::BtrIo,
     buf::pool::{BufferPool, GetMode, LatchMode, ReadAhead},
+    data::data0types::DTuple,
     dict::dict0crea::FkAction,
     innodb::innodb0types::{DbErr as InnerErr, PageId},
     log::log0log::Log,
@@ -37,7 +38,11 @@ use crate::{
     page::page0page::{
         page_get_max_insert_size, page_get_max_insert_size_after_reorganize,
     },
-    row::{row0test::scan, row0types::RecCopy},
+    row::{
+        row0row::{row_build_index_entry, try_row_build},
+        row0test::scan,
+        row0types::RecCopy,
+    },
     srv::{PageFormat, Srv},
     tests::{
         test0event::Recorder,
@@ -61,6 +66,8 @@ pub(super) enum Kind {
     Beside,
     /// With both indexes.
     Both,
+    /// With `w`, and a unique index on it and the key.
+    Unique,
     NoKey,
 }
 
@@ -81,9 +88,14 @@ pub(super) async fn create(e: &Engine, name: &str, kind: Kind) {
     if matches!(kind, Kind::Secondary | Kind::Both) {
         s.add_index("by_v").unwrap().add_col("v", 20).unwrap();
     }
-    if matches!(kind, Kind::Beside | Kind::Both) {
+    if matches!(kind, Kind::Beside | Kind::Both | Kind::Unique) {
         s.add_u32_col("w").unwrap();
-        s.add_index("by_w").unwrap().add_col("w", 0).unwrap();
+        let mut by_w = s.add_index("by_w").unwrap();
+        by_w.add_col("w", 0).unwrap();
+        if kind == Kind::Unique {
+            by_w.add_col("a", 0).unwrap();
+            by_w.set_unique();
+        }
     }
     trx.table_create(&s).await.unwrap();
     trx.commit().await.unwrap();
@@ -738,15 +750,33 @@ async fn both_ways_write_the_same(
     assert_eq!(short.1.len(), long.1.len());
 }
 
-/// The keys of the rows, which are the same in each index. Entries that are
-/// marked as deleted don't count, nor do dropped indexes.
-async fn keys_by_index(e: &Engine, name: &str) -> Vec<u32> {
+/// The keys of the rows. Each index has the entries of these rows. Those that
+/// are marked as deleted don't count, nor do dropped indexes.
+pub(super) async fn keys_by_index(e: &Engine, name: &str) -> Vec<u32> {
     let t = table(e, name).await;
     let mut all: Option<Vec<u32>> = None;
+    let mut rows = Vec::new();
     for i in t.indexes.iter().filter(|i| !i.is_dropped()) {
         let mut io = e.srv().unwrap().io.read().await.unwrap();
-        let recs = scan(&mut io, i).await;
+        let mut recs = scan(&mut io, i).await;
         drop(io);
+        recs.retain(|r| !r.is_deleted());
+        if i.is_clust() {
+            let row = |r| try_row_build(&t, r, None).unwrap().0;
+            rows = recs.iter().map(row).collect();
+        }
+        let bytes = |r: &RecCopy| {
+            Vec::from_iter(r.fields().map(|f| f.map(<[u8]>::to_vec)))
+        };
+        let of_row = |row: &DTuple| {
+            let entry = row_build_index_entry(row, None, i).unwrap();
+            bytes(&RecCopy::from_tuple(&i.def, &entry, 0).unwrap())
+        };
+        let mut want: Vec<_> = rows.iter().map(of_row).collect();
+        let mut found: Vec<_> = recs.iter().map(bytes).collect();
+        want.sort();
+        found.sort();
+        assert!(found == want, "other entries in {}", i.dict.name);
         let key_field = (0..i.n_fields()).find(|f| i.col_no(*f) == 0).unwrap();
         let key = |r: &RecCopy| {
             let values = i.values(r).unwrap();
@@ -754,8 +784,7 @@ async fn keys_by_index(e: &Engine, name: &str) -> Vec<u32> {
             // The sign is stored the other way round.
             u32::from_be_bytes(a.try_into().unwrap()) ^ 1 << 31
         };
-        let mut keys: Vec<u32> =
-            recs.iter().filter(|r| !r.is_deleted()).map(key).collect();
+        let mut keys: Vec<u32> = recs.iter().map(key).collect();
         keys.sort();
         match &all {
             Some(all) => assert_eq!(&keys, all, "{}", i.dict.name),
@@ -770,33 +799,89 @@ async fn wait_unfinished(trx: &Trx) {
     timeout(LIMIT, trx.itrx().unwrap().wait_unfinished()).await.unwrap();
 }
 
+/// The first byte of `v` in the row `a`, if it is there.
+async fn byte_of(e: &Engine, a: u32) -> Option<u8> {
+    let trx = begin(e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let mut k = c.clust_search_tuple_create();
+    k.write_u32(0, a).unwrap();
+    c.set_match_mode(MatchMode::Exact);
+    let byte = match c.moveto(&k, SrchMode::Ge).await.into_result() {
+        Ok(_) => {
+            let mut t = c.clust_read_tuple_create();
+            c.read_row(&mut t).await.unwrap();
+            Some(t.col_get_value(1).unwrap().unwrap()[0])
+        }
+        Err(_) => None,
+    };
+    drop(c);
+    trx.commit().await.unwrap();
+    byte
+}
+
 /// A change of all indexes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum What {
     Insert,
     Delete,
+    Update,
+    /// An update that others only stop at the new entry, when the old one is
+    /// marked already.
+    UpdateNew,
 }
 
 impl What {
-    /// Gets ready for the change of the row `a`, which is there for a delete.
-    async fn prepare(self, c: &mut Cursor<'_>, a: u32) -> Tuple {
-        if self == What::Delete {
+    fn is_update(self) -> bool {
+        matches!(self, What::Update | What::UpdateNew)
+    }
+
+    /// The row to change. Only an insert adds one.
+    fn key(self) -> u32 {
+        if self == What::Insert { 4001 } else { 4000 }
+    }
+
+    /// The row whose place in an index others lock to stop the change of `a`.
+    fn stops_before(self, a: u32) -> u32 {
+        a + u32::from(self == What::UpdateNew)
+    }
+
+    /// The first byte of `v` in the row `a` after the change, or without it.
+    fn byte(self, a: u32, is_done: bool) -> Option<u8> {
+        match self {
+            What::Insert => is_done.then_some(a as u8),
+            What::Delete => (!is_done).then_some(a as u8),
+            _ => Some((a + u32::from(is_done)) as u8),
+        }
+    }
+
+    /// Gets ready for the change of the row `a`, which is there if it isn't an
+    /// insert. Returns the old and the new row.
+    async fn prepare(self, c: &mut Cursor<'_>, a: u32) -> [Tuple; 2] {
+        let old = row(c, a, 60);
+        let mut new = row(c, a, 60);
+        if self != What::Insert {
             let mut k = c.clust_search_tuple_create();
             k.write_u32(0, a).unwrap();
             c.set_lock_mode(LckMode::X).await.unwrap();
             c.moveto(&k, SrchMode::Ge).await.into_result().unwrap();
         }
-        row(c, a, 60)
+        if self.is_update() {
+            // Both indexes change.
+            new.col_set_value(1, Some(&[(a + 1) as u8; 60])).unwrap();
+            set_w(&mut new, a + 1);
+        }
+        [old, new]
     }
 
     fn try_on<'t>(
         self,
         c: &mut Cursor<'t>,
-        row: &Tuple,
+        [old, new]: &[Tuple; 2],
     ) -> Option<std::result::Result<(), HalfChange<'t>>> {
         match self {
-            What::Insert => c.try_insert_row(row),
+            What::Insert => c.try_insert_row(new),
             What::Delete => c.try_delete_row(),
+            _ => c.try_update_row(old, new),
         }
     }
 }
@@ -808,7 +893,7 @@ impl What {
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_goes_on_after_a_missing_page(
-    #[values(What::Insert, What::Delete)] what: What,
+    #[values(What::Insert, What::Delete, What::Update)] what: What,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let (e, _) = Setup::new(ReadAhead::Off).start(dir.path()).await;
@@ -822,6 +907,7 @@ async fn a_change_goes_on_after_a_missing_page(
     c.delete_row_waiting().await.unwrap();
     let mut want: Vec<u32> = (1..800).map(|i| 10 * i).collect();
     want.push(1);
+    let mut changed = Vec::new();
     for goes_on in [true, false] {
         let (mut n_none, mut n_half) = (0, 0);
         for n in 0.. {
@@ -831,6 +917,7 @@ async fn a_change_goes_on_after_a_missing_page(
             let mut is_done = || match what {
                 What::Insert => want.push(a),
                 What::Delete => want.retain(|k| *k != a),
+                _ => (),
             };
             let undo_no = itrx.get_undo_no();
             let (r, was_missing) = {
@@ -867,6 +954,7 @@ async fn a_change_goes_on_after_a_missing_page(
                 assert_eq!(itrx.get_undo_no(), undo_no);
             }
             assert!(itrx.try_turn().is_some());
+            changed.push((a, goes_on));
         }
         assert!(n_none > 0);
         // The root and the leaf of `by_v`, and `by_w`, which has one page.
@@ -876,6 +964,9 @@ async fn a_change_goes_on_after_a_missing_page(
     trx.commit().await.unwrap();
     want.sort();
     assert_eq!(keys_by_index(&e, "db/t").await, want);
+    for (a, is_done) in changed {
+        assert_eq!(byte_of(&e, a).await, what.byte(a, is_done), "{a}");
+    }
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
@@ -914,7 +1005,13 @@ async fn lock_from(e: &Engine, trx: &Trx, at: &str, key: u32) {
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_waits_at_another_index(
-    #[values(What::Insert, What::Delete)] what: What,
+    #[values(
+        What::Insert,
+        What::Delete,
+        What::Update,
+        What::UpdateNew
+    )]
+    what: What,
     #[values("by_v", "by_w")] at: &str,
     #[values(
         Then::GoesOn,
@@ -939,9 +1036,9 @@ async fn a_change_waits_at_another_index(
     let mut c = open(e, &trx, "db/t").await;
     insert(&mut c, 1, 60).await.unwrap();
 
-    let key = if what == What::Insert { 4001 } else { 4000 };
+    let key = what.key();
     let other = begin(e).await;
-    lock_from(e, &other, at, key).await;
+    lock_from(e, &other, at, what.stops_before(key)).await;
     let new = what.prepare(&mut c, key).await;
     let n_locks = srv.lock_sys.n_locks();
     let half = what.try_on(&mut c, &new).unwrap().err().unwrap();
@@ -984,6 +1081,8 @@ async fn a_change_waits_at_another_index(
             let db = api0force_tests::start(dir.path(), 0).await.unwrap();
             db.recovered().await.unwrap();
             assert_eq!(keys_by_index(&db.engine, "db/t").await.len(), 800);
+            let byte = byte_of(&db.engine, key).await;
+            assert_eq!(byte, what.byte(key, false));
             db.shutdown().await.unwrap();
             return;
         }
@@ -997,6 +1096,8 @@ async fn a_change_waits_at_another_index(
             let db = api0force_tests::start(dir.path(), 0).await.unwrap();
             db.recovered().await.unwrap();
             assert_eq!(keys_by_index(&db.engine, "db/t").await.len(), 800);
+            let byte = byte_of(&db.engine, key).await;
+            assert_eq!(byte, what.byte(key, false));
             db.shutdown().await.unwrap();
             return;
         }
@@ -1016,9 +1117,12 @@ async fn a_change_waits_at_another_index(
         _ if then != Then::GoesOn => (),
         What::Insert => want.push(key),
         What::Delete => want.retain(|k| *k != key),
+        _ => (),
     }
     want.sort();
     assert_eq!(keys_by_index(e, "db/t").await, want);
+    let byte = byte_of(e, key).await;
+    assert_eq!(byte, what.byte(key, then == Then::GoesOn));
     db.shutdown().await.unwrap();
 }
 
@@ -1028,7 +1132,7 @@ async fn a_change_waits_at_another_index(
 #[rstest]
 #[tokio::test]
 async fn a_dropped_change_is_unfinished_before_it_gives_the_turn_back(
-    #[values(What::Insert, What::Delete)] what: What,
+    #[values(What::Insert, What::Delete, What::Update)] what: What,
     #[values(false, true)] has_begun: bool,
 ) {
     /// Whether the change was unfinished when this was woken first.
@@ -1052,7 +1156,7 @@ async fn a_dropped_change_is_unfinished_before_it_gives_the_turn_back(
         o.first().await.unwrap();
         while o.next().await.is_ok() {}
     }
-    let key = if what == What::Insert { 4001 } else { 4000 };
+    let key = what.key();
     let new = what.prepare(&mut c, key).await;
     let half = what.try_on(&mut c, &new).unwrap().err().unwrap();
     let woken = Arc::new(Woken(itrx.clone(), Default::default()));
@@ -1084,7 +1188,7 @@ async fn a_dropped_change_is_unfinished_before_it_gives_the_turn_back(
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_passes_a_dropped_index(
-    #[values(What::Insert, What::Delete)] what: What,
+    #[values(What::Insert, What::Delete, What::Update)] what: What,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let (e, _) = Setup::new(ReadAhead::Off).start(dir.path()).await;
@@ -1097,7 +1201,7 @@ async fn a_change_passes_a_dropped_index(
     let t = c.live.as_ref().unwrap().rt.clone();
     let dropped: Vec<_> = t.indexes.iter().map(|i| i.is_dropped()).collect();
     assert_eq!(dropped, [false, true, false]);
-    let first = if what == What::Insert { 4001 } else { 4000 };
+    let first = what.key();
     for key in [first, first + 10] {
         let row = what.prepare(&mut c, key).await;
         match what.try_on(&mut c, &row) {
@@ -1113,9 +1217,15 @@ async fn a_change_passes_a_dropped_index(
     trx.commit().await.unwrap();
     let keys = keys_by_index(&e, "db/t").await;
     for key in [first, first + 10] {
-        assert_eq!(keys.contains(&key), what == What::Insert);
+        assert_eq!(keys.contains(&key), what != What::Delete);
+        assert_eq!(byte_of(&e, key).await, what.byte(key, true));
     }
-    assert_eq!(keys.len(), if what == What::Insert { 802 } else { 798 });
+    let n = match what {
+        What::Insert => 802,
+        What::Delete => 798,
+        _ => 800,
+    };
+    assert_eq!(keys.len(), n);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
@@ -1125,7 +1235,13 @@ async fn a_change_passes_a_dropped_index(
 #[rstest]
 #[tokio::test]
 async fn a_change_panics_at_each_event(
-    #[values(What::Insert, What::Delete)] what: What,
+    #[values(
+        What::Insert,
+        What::Delete,
+        What::Update,
+        What::UpdateNew
+    )]
+    what: What,
     #[values(None, Some("by_v"), Some("by_w"))] stops_at: Option<&str>,
 ) {
     let dir = tempfile::tempdir().unwrap();
@@ -1137,15 +1253,15 @@ async fn a_change_panics_at_each_event(
         let trx = begin(e).await;
         let mut c = open(e, &trx, "db/t").await;
         insert(&mut c, 1, 60).await.unwrap();
-        if what == What::Delete {
-            // The transaction has an undo log for deletes, too.
+        if what != What::Insert {
+            // The transaction has an undo log for these, too.
             what.prepare(&mut c, 0).await;
             c.delete_row_waiting().await.unwrap();
         }
-        let key = if what == What::Insert { 4001 } else { 4000 };
+        let key = what.key();
         let other = begin(e).await;
         if let Some(index) = stops_at {
-            lock_from(e, &other, index, key).await;
+            lock_from(e, &other, index, what.stops_before(key)).await;
         }
         let new = what.prepare(&mut c, key).await;
 
@@ -1198,8 +1314,10 @@ async fn a_change_panics_at_each_event(
         drop(c);
         if !has_panicked {
             assert_eq!(has_stopped, stops_at.is_some());
-            // The commits in three indexes, and the turn to two of them.
-            assert!(at > 5, "{at} events");
+            // The commits in three indexes, and the turn to two of them. An
+            // update has two commits and turns in each of these.
+            let n = if what.is_update() { 9 } else { 5 };
+            assert!(at > n, "{at} events");
             trx.rollback().await.unwrap();
             break;
         }
@@ -1208,6 +1326,8 @@ async fn a_change_panics_at_each_event(
         db = api0force_tests::start(dir.path(), 0).await.unwrap();
         db.recovered().await.unwrap();
         assert_eq!(keys_by_index(&db.engine, "db/t").await, want);
+        let byte = byte_of(&db.engine, key).await;
+        assert_eq!(byte, what.byte(key, false), "event {at}");
     }
     db.shutdown().await.unwrap();
 }

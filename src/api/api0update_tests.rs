@@ -13,11 +13,12 @@ use super::{
     api0cur::changes_of,
     api0force_tests,
     api0insert_tests::{
-        Kind, LIMIT, Planted, begin, create, fill, insert, leaf_of, log,
-        open as open_ix, page, pages, set_w, start, state,
+        Kind, LIMIT, Planted, begin, create, fill, insert, keys_by_index,
+        leaf_of, log, open as open_ix, page, pages, set_w, start, state,
     },
     api0meet_tests::constraint,
     api0prefix_tests::create_index,
+    api0truncated_tests::purge,
     *,
 };
 #[cfg(target_os = "linux")]
@@ -381,7 +382,7 @@ async fn rarer_changes_take_the_ordinary_way() {
     let dir = tempfile::tempdir().unwrap();
     let e = start(dir.path()).await;
     let tables = [
-        ("db/by_v", Kind::Secondary),
+        ("db/by_w", Kind::Unique),
         ("db/no_key", Kind::NoKey),
         ("db/parent", Kind::Plain),
         ("db/child", Kind::Plain),
@@ -497,9 +498,15 @@ async fn rarer_changes_take_the_ordinary_way() {
         let mut old = other.clust_read_tuple_create();
         other.read_row(&mut old).await.unwrap();
         let a = old.read_u32(0).unwrap().unwrap();
-        let new = Some(row(&other, a, 60, 9));
+        let mut new = row(&other, a, 60, 9);
+        if kind == Kind::Unique {
+            // Only its own column matters.
+            assert!(other.try_update_row(&old, &new).unwrap().is_ok());
+            new.write_u32(2, 69).unwrap();
+        }
+        let new = Some(new);
         refuses!(name, other, old, new, Ok(()));
-        if kind == Kind::Secondary {
+        if kind == Kind::Unique {
             assert!(other.try_delete_row().unwrap().is_ok());
         } else {
             refuses!(name, other, old, none, Ok(()));
@@ -525,7 +532,7 @@ async fn rarer_changes_take_the_ordinary_way() {
         assert!(rows(&e, name).await.contains(&(4000, 60, 8)), "{name}");
     }
     for (name, n) in [
-        ("db/by_v", 799),
+        ("db/by_w", 799),
         ("db/no_key", 799),
         ("db/parent", 799),
         ("db/child", 798),
@@ -535,9 +542,8 @@ async fn rarer_changes_take_the_ordinary_way() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// If the table has another index, an update takes the short way only if it
-/// leaves the column of that index alone, and a delete always does. The index
-/// then finds the rows as they are.
+/// If the table has another index, that one finds the rows as they are after an
+/// update that leaves its column alone or changes it, and after a delete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_beside_another_index() {
     let dir = tempfile::tempdir().unwrap();
@@ -555,8 +561,7 @@ async fn a_change_beside_another_index() {
         let old = at(&mut c, *a).await;
         let mut new = row(&c, *a, 60, *v);
         new.write_u32(2, 69).unwrap();
-        assert!(c.try_update_row(&old, &new).is_none());
-        c.update_row(&old, &new).await.unwrap();
+        assert!(c.try_update_row(&old, &new).unwrap().is_ok());
         // The next change doesn't touch the index again.
         let old = at(&mut c, *a).await;
         *v += 1;
@@ -723,7 +728,7 @@ async fn cached_undo_pages(e: &Engine) -> Vec<Vec<u8>> {
 /// Both ways write the same pages, with rows that move, several undo pages and
 /// rollbacks in between, also if the table has an index that the updates don't
 /// touch. With two more indexes, there are more deletes, which mark the
-/// entries of all.
+/// entries of all, and the updates change one of them or both.
 #[rstest]
 #[tokio::test]
 async fn both_ways_write_the_same(
@@ -743,7 +748,7 @@ async fn both_ways_write_the_same(
         let mut v = e.open_table("db/t", Some(&view)).await.unwrap();
         v.first().await.unwrap();
         let mut rng = StdRng::seed_from_u64(7);
-        let (mut n, mut n_short, mut n_deletes) = (0, 0, 0);
+        let (mut n, mut n_short, mut n_deletes, mut n_half) = (0, 0, 0, 0);
         for i in 0.. {
             if n >= CHANGES {
                 break;
@@ -764,7 +769,11 @@ async fn both_ways_write_the_same(
                     0 => rng.random_range(0..200),
                     _ => old.col_get_value(1).unwrap().unwrap().len(),
                 };
-                let new = row(&c, a, len, rng.random());
+                let mut new = row(&c, a, len, rng.random());
+                if kind == Kind::Both {
+                    // Some get a value again that they have had.
+                    new.write_u32(2, rng.random_range(0..4)).unwrap();
+                }
                 let r = match is_short {
                     true if deletes => c.try_delete_row(),
                     true => c.try_update_row(&old, &new),
@@ -774,7 +783,11 @@ async fn both_ways_write_the_same(
                     Some(r) => {
                         n_short += 1;
                         n_deletes += usize::from(deletes);
-                        assert!(r.is_ok());
+                        if let Err(half) = r {
+                            // Mostly the page of the new entry is full.
+                            n_half += 1;
+                            c.end_change(half).await.unwrap();
+                        }
                     }
                     None if deletes => {
                         c.delete_row_waiting().await.unwrap();
@@ -788,13 +801,13 @@ async fn both_ways_write_the_same(
                 _ => trx.commit().await.unwrap(),
             }
         }
-        // The updates change the index `by_v`.
-        let enough = if kind == Kind::Both { 200 } else { CHANGES / 2 };
-        assert!(!is_short || n_short > enough, "{n_short}");
+        assert!(!is_short || n_short > CHANGES / 2, "{n_short}");
+        assert!(n_half < if kind == Kind::Both { 200 } else { 1 }, "{n_half}");
         assert!(!is_short || n_deletes > 50, "{n_deletes}");
         let space = table(&e, "db/t").await.clust().def.space;
         let n_pages =
             e.srv().unwrap().stack.env.fil.space_get_size(space).await as u32;
+        keys_by_index(&e, "db/t").await;
         let rows = rows(&e, "db/t").await;
         assert!((400..790).contains(&rows.len()), "{}", rows.len());
         let mut all = pages(&e, space, n_pages).await;
@@ -811,6 +824,94 @@ async fn both_ways_write_the_same(
         let differs = a.iter().zip(b).position(|(a, b)| a != b);
         assert_eq!(differs, None, "page {i}");
     }
+}
+
+/// An update sets an indexed column back to a value whose entry is still there
+/// with its mark, or to one that only differs in its case, which the index
+/// takes for the same. Both ways write the same pages.
+#[rstest]
+#[tokio::test]
+async fn an_update_takes_up_a_marked_entry(
+    #[values(PageFormat::Plain, PageFormat::Truncated)] format: PageFormat,
+    #[values(true, false)] in_one_trx: bool,
+) {
+    async fn find(c: &mut Cursor<'_>) -> Tuple {
+        let mut k = c.clust_search_tuple_create();
+        k.write_u32(0, 1).unwrap();
+        c.moveto(&k, SrchMode::Ge).await.into_result().unwrap();
+        let mut t = c.clust_read_tuple_create();
+        c.read_row(&mut t).await.unwrap();
+        t
+    }
+    let mut results = Vec::new();
+    for is_short in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Setup { format, ..Setup::new(ReadAhead::Off) };
+        let (e, _) = s.start(dir.path()).await;
+        e.database_create("db").await.unwrap();
+        let trx = begin(&e).await;
+        trx.schema_lock_exclusive().await.unwrap();
+        let mut s = TableSchema::new("db/t", TblFmt::Dynamic, 0).unwrap();
+        s.add_u32_col("a").unwrap();
+        s.add_varchar_col("v", 20).unwrap();
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("a", 0).unwrap();
+        pk.set_clustered();
+        s.add_index("by_v").unwrap().add_col("v", 0).unwrap();
+        trx.table_create(&s).await.unwrap();
+        trx.commit().await.unwrap();
+        let trx = begin(&e).await;
+        let mut c = open_ix(&e, &trx, "db/t").await;
+        for (a, v) in [(0, "aaa"), (1, "abc"), (2, "abd"), (3, "xyz")] {
+            let mut t = c.clust_read_tuple_create();
+            t.write_u32(0, a).unwrap();
+            t.col_set_value(1, Some(v.as_bytes())).unwrap();
+            c.insert_row(&t).await.unwrap();
+        }
+        drop(c);
+        trx.commit().await.unwrap();
+
+        // Purge would remove the marked entries.
+        let view = begin(&e).await;
+        let mut seen = e.open_table("db/t", Some(&view)).await.unwrap();
+        seen.first().await.unwrap();
+        let mut trx = begin(&e).await;
+        let space = table(&e, "db/t").await.clust().def.space;
+        let values = ["xyz", "abc", "ABC", "abC", "xyz", "XYZ", "Abc"];
+        for v in values {
+            let mut c = open(&e, &trx, "db/t").await;
+            let old = find(&mut c).await;
+            let mut new = find(&mut c).await;
+            new.col_set_value(1, Some(v.as_bytes())).unwrap();
+            if is_short {
+                assert!(c.try_update_row(&old, &new).unwrap().is_ok(), "{v}");
+            } else {
+                c.update_row_waiting(&old, &new).await.unwrap();
+            }
+            let now = find(&mut c).await;
+            assert_eq!(now.col_get_value(1).unwrap(), Some(v.as_bytes()));
+            drop(c);
+            assert_eq!(keys_by_index(&e, "db/t").await, [0, 1, 2, 3], "{v}");
+            if !in_one_trx {
+                trx.commit().await.unwrap();
+                trx = begin(&e).await;
+            }
+        }
+        let t = find(&mut seen).await;
+        assert_eq!(t.col_get_value(1).unwrap(), Some(&b"abc"[..]));
+        let n = e.srv().unwrap().stack.env.fil.space_get_size(space).await;
+        results.push(pages(&e, space, n as u32).await);
+        trx.rollback().await.unwrap();
+        assert_eq!(keys_by_index(&e, "db/t").await, [0, 1, 2, 3]);
+        let t = find(&mut seen).await;
+        assert_eq!(t.col_get_value(1).unwrap(), Some(&b"abc"[..]));
+        drop(seen);
+        view.commit().await.unwrap();
+        purge(&e).await;
+        assert_eq!(keys_by_index(&e, "db/t").await, [0, 1, 2, 3]);
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+    assert!(results[0] == results[1], "other pages");
 }
 
 /// The first change of a transaction takes a cached undo segment, behind the

@@ -893,23 +893,44 @@ fn inserts_meet_the_end_of_their_transaction() {
 /// back. It waits for the rest of the insert, so that no entry is left.
 #[test]
 fn half_an_insert_meets_the_end_of_its_transaction() {
-    half_a_change(false, false);
+    half_a_change(false, Half::Insert);
 }
 
 /// The same, if the caller gives the insert up at the second index, and the
 /// other handle commits. Then the rows before that one are there.
 #[test]
 fn a_dropped_half_of_an_insert_meets_the_end_of_its_transaction() {
-    half_a_change(true, false);
+    half_a_change(true, Half::Insert);
 }
 
 /// The same for a delete, which waits for the lock of an entry.
 #[test]
 fn half_a_delete_meets_the_end_of_its_transaction() {
-    half_a_change(false, true);
+    half_a_change(false, Half::Delete);
 }
 
-fn half_a_change(drops: bool, deletes: bool) {
+/// The same for an update, which has marked the old entry and waits for the
+/// place of the new one.
+#[test]
+fn half_an_update_meets_the_end_of_its_transaction() {
+    half_a_change(false, Half::Update);
+}
+
+/// The same, if the caller gives the update up there.
+#[test]
+fn a_dropped_half_of_an_update_meets_the_end_of_its_transaction() {
+    half_a_change(true, Half::Update);
+}
+
+/// What stops halfway.
+#[derive(Clone, Copy, PartialEq)]
+enum Half {
+    Insert,
+    Delete,
+    Update,
+}
+
+fn half_a_change(drops: bool, what: Half) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let n_half: &'static AtomicUsize = Box::leak(Box::default());
     const V: &str = "db/v";
@@ -928,7 +949,12 @@ fn half_a_change(drops: bool, deletes: bool) {
             let t = e.open_table(V, Some(&holder)).await.unwrap();
             let mut c = t.open_index_using_name("by_b").await.unwrap();
             c.set_lock_mode(LckMode::S).await.unwrap();
-            let mut r = c.first().await;
+            // An update has to find its old entry without a lock.
+            let first = if what == Half::Update { 7 } else { 0 };
+            let mut k = c.sec_search_tuple_create();
+            k.write_u32(0, first).unwrap();
+            let mut r =
+                c.moveto(&k, SrchMode::Ge).await.into_result().map(drop);
             while r.is_ok() {
                 r = c.next().await;
             }
@@ -943,7 +969,7 @@ fn half_a_change(drops: bool, deletes: bool) {
                 return;
             }
             for a in 71..76 {
-                if deletes {
+                if what != Half::Insert {
                     let mut k = c.clust_search_tuple_create();
                     k.write_u32(0, 10 * (a - 71)).unwrap();
                     if c.set_lock_mode(LckMode::X).await.is_err()
@@ -954,20 +980,33 @@ fn half_a_change(drops: bool, deletes: bool) {
                     {
                         return;
                     }
-                    match c.try_delete_row() {
-                        Some(Ok(())) => {}
+                    let mut old = c.clust_read_tuple_create();
+                    if c.read_row(&mut old).await.is_err() {
+                        return;
+                    }
+                    let mut new = old.clone();
+                    new.write_u32(1, a).unwrap();
+                    let r = match what {
+                        Half::Update => c.try_update_row(&old, &new),
+                        _ => c.try_delete_row(),
+                    };
+                    let r = match r {
+                        Some(Ok(())) => Ok(()),
                         Some(Err(half)) => {
                             n_half.fetch_add(1, Ordering::Relaxed);
                             yield_now().await;
-                            if c.end_change(half).await.is_err() {
+                            if drops {
                                 return;
                             }
+                            c.end_change(half).await
                         }
-                        None => {
-                            if c.delete_row_waiting().await.is_err() {
-                                return;
-                            }
+                        None if what == Half::Update => {
+                            c.update_row_waiting(&old, &new).await
                         }
+                        None => c.delete_row_waiting().await,
+                    };
+                    if r.is_err() {
+                        return;
                     }
                     continue;
                 }
@@ -1012,7 +1051,11 @@ fn half_a_change(drops: bool, deletes: bool) {
         let id = e.table_get_id(V).await.unwrap().0;
         let mut m = srv.io.mtr().await.unwrap();
         for i in &srv.row_table(id).unwrap().indexes {
-            let recs = scan(&mut m, i).await;
+            let mut recs = scan(&mut m, i).await;
+            if drops && what == Half::Update {
+                // Purge may not have come to the old entries.
+                recs.retain(|r| !r.is_deleted());
+            }
             assert_eq!(recs.len(), rows.len(), "{WRONG_ENTRIES}");
             let marked = recs.iter().any(|r| r.is_deleted());
             assert!(!marked, "{WRONG_ENTRIES}");

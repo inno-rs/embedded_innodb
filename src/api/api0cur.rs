@@ -73,7 +73,7 @@ use crate::{
         },
         row0upd::{Upd, UpdField},
         row0updn::{
-            RestOfDelete, UpdNode, row_try_change, row_update_for_client,
+            RestOfChange, UpdNode, row_try_change, row_update_for_client,
             row_update_from,
         },
         row0vers::{VersionWait, held_user_rec},
@@ -109,8 +109,8 @@ enum Left {
     Failed(InnerErr),
     /// The row isn't in all indexes yet.
     Insert(InsNode),
-    /// The row isn't deleted from all indexes yet.
-    Delete(Box<UpdNode>),
+    /// The row isn't updated in all indexes yet, or deleted from all.
+    Change(Box<UpdNode>),
 }
 
 impl Left {
@@ -136,9 +136,13 @@ impl Left {
                     n.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 }
-                Left::Delete(mut node) => {
+                Left::Change(mut node) => {
                     row_update_from(env, &me, &mut node, savept).await?;
-                    let n = &s.stats.mine().rows_deleted;
+                    let stats = s.stats.mine();
+                    let n = match node.is_delete {
+                        true => &stats.rows_deleted,
+                        false => &stats.rows_updated,
+                    };
                     n.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 }
@@ -930,12 +934,8 @@ impl<'t> Cursor<'t> {
                         n.fetch_add(1, Ordering::Relaxed);
                         return Some(Ok(()));
                     }
-                    Ok(Some(RestOfDelete { row, rest })) => {
-                        let Rest { index_pos, savept } = rest;
-                        let (rt, id) = (l.rt.clone(), t.id());
-                        let node =
-                            UpdNode::rest_of_delete(rt, row, index_pos, id);
-                        (Left::Delete(Box::new(node)), savept)
+                    Ok(Some(RestOfChange { node, savept })) => {
+                        (Left::Change(node), savept)
                     }
                     Err((e, savept)) => (Left::Failed(e), savept),
                 };

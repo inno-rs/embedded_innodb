@@ -63,8 +63,34 @@ impl Change {
         old: &Tuple,
         by: u32,
     ) -> Result<()> {
+        match self.new_row(c, old, by)? {
+            Some(new) => c.update_row(old, &new).await,
+            None => c.delete_row().await,
+        }
+    }
+
+    /// The same in the ordinary way.
+    async fn run_waiting(
+        self,
+        c: &mut Cursor<'_>,
+        old: &Tuple,
+        by: u32,
+    ) -> Result<()> {
+        match self.new_row(c, old, by)? {
+            Some(new) => c.update_row_waiting(old, &new).await,
+            None => c.delete_row_waiting().await,
+        }
+    }
+
+    /// [`Self::of`] the row `old`.
+    fn new_row(
+        self,
+        c: &Cursor<'_>,
+        old: &Tuple,
+        by: u32,
+    ) -> Result<Option<Tuple>> {
         let Some((a, b, len)) = self.of(row_of(old), by) else {
-            return c.delete_row().await;
+            return Ok(None);
         };
         let mut new = c.clust_read_tuple_create();
         new.write_u32(0, a)?;
@@ -73,7 +99,7 @@ impl Change {
         let v = vec![by as u8; len];
         let same = matches!(self, Change::B | Change::Move);
         new.col_set_value(2, Some(if same { old_v } else { &v }))?;
-        c.update_row(old, &new).await
+        Ok(Some(new))
     }
 }
 
@@ -1093,11 +1119,8 @@ async fn a_change_asks_for_the_lock_only_without_one() {
     let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
     for (n, change) in [(1, Change::B), (2, Change::Delete)] {
         let old = read(&mut c, 3).await.unwrap();
-        // The short way of a delete asks differently.
-        match change {
-            Change::Delete => c.delete_row_waiting().await.unwrap(),
-            _ => change.run(&mut c, &old, 2).await.unwrap(),
-        }
+        // The short way asks differently.
+        change.run_waiting(&mut c, &old, 2).await.unwrap();
         assert_eq!(n_asked(), n);
     }
     drop(c);

@@ -39,7 +39,7 @@ use crate::{
             row_upd_index_entry_sys_field,
         },
     },
-    data::data0types::{BigRec, DATA_TRX_ID, DTuple},
+    data::data0types::{BigRec, DATA_TRX_ID, DField, DTuple},
     dict::dict0mem::DictForeign,
     fut::fut0fut::waiting,
     innodb::innodb0types::{DbErr, TrxId},
@@ -59,19 +59,19 @@ use crate::{
         row0env::RowEnv,
         row0ext::{BtrExtern, RowExt},
         row0ins::{
-            BoxFut, EntryStep, FkCtx, FkNode, Rest, row_ins_index_entry,
+            BoxFut, EntryStep, FkCtx, FkNode, row_ins_index_entry,
             row_upd_check_references_constraints, row_upd_index_is_referenced,
-            store_long_values,
+            store_long_values, try_further_entry,
         },
         row0row::{
             row_build_index_entry, row_build_index_entry_of_rec,
             row_get_rec_trx_id, try_row_build, try_search_index_entry,
         },
         row0trx::{ExtPrefixes, RowTrx, modify_rec, trx_handle},
-        row0types::{RecCopy, RowIndex, RowTable},
+        row0types::{RecCopy, RowIndex, RowTable, dfield_bytes},
         row0upd::{
-            Upd, row_upd_changes_ord_field_binary, stored_update,
-            try_row_upd_replace,
+            Upd, row_upd_changes_ord_field_binary,
+            row_upd_changes_ord_field_of, stored_update, try_row_upd_replace,
         },
         row0vers::held_user_rec,
     },
@@ -171,22 +171,32 @@ impl UpdNode {
         }
     }
 
-    /// The node of a statement of `trx_id` that has deleted `row` from the
-    /// indexes before `index_pos` ([`row_try_change`]).
-    pub(crate) fn rest_of_delete(
-        table: Arc<RowTable>,
-        row: DTuple,
-        index_pos: usize,
+    /// The node of a statement of `trx_id` that has changed the row, which was
+    /// `rec`, in the clustered index and in the others up to `left`
+    /// ([`row_try_change`]).
+    fn rest_of_change(
+        table: &Arc<RowTable>,
+        rec: &RecCopy,
+        update: Option<&Upd>,
+        left: (usize, EntryStep),
         trx_id: u64,
-    ) -> Self {
-        UpdNode {
-            is_delete: true,
-            state: UpdState::UpdateAllSec,
-            index_pos,
-            trx_id,
-            row: Some(row),
-            ..Self::new(table)
+    ) -> Result<Self, Stop> {
+        let (row, _) = try_row_build(table, rec, None)?;
+        let (index_pos, step) = left;
+        let mut node =
+            UpdNode { index_pos, step, trx_id, ..Self::new(table.clone()) };
+        if let Some(update) = update {
+            let mut new = row.clone();
+            try_row_upd_replace(table, &mut new, update, None)?;
+            node.upd_row = Some(new);
+            node.update = update.clone();
+            node.state = UpdState::UpdateSomeSec;
+        } else {
+            node.is_delete = true;
+            node.state = UpdState::UpdateAllSec;
         }
+        node.row = Some(row);
+        Ok(node)
     }
 
     /// `btr_pcur_copy_stored_position`: the record to update is the one
@@ -805,16 +815,17 @@ pub(crate) async fn row_update_from(
     }
 }
 
-/// A row that isn't deleted from all indexes yet.
-pub(crate) struct RestOfDelete {
-    /// The row as it was.
-    pub(crate) row: DTuple,
-    pub(crate) rest: Rest,
+/// A change of a row that isn't in all indexes yet.
+pub(crate) struct RestOfChange {
+    /// Goes on with it ([`row_update_from`]).
+    pub(crate) node: Box<UpdNode>,
+    /// From before the statement.
+    pub(crate) savept: TrxSavept,
 }
 
 /// [`row_update_for_client`] of the row at `pcur`, if that takes no waiting
-/// and no read: an update in place that changes no column of any index, or a
-/// delete mark without an `update`, which the other indexes get, too.
+/// and no read: an update in place that changes no column of a unique index, or
+/// a delete mark without an `update`. The other indexes get their entries, too.
 /// `None`: it has to wait, or it is one of the rarer cases. Then no page has
 /// changed, and the caller goes the ordinary way. The transaction may have got
 /// its id and the IX lock, which that needs, too. After an error, the caller
@@ -822,8 +833,8 @@ pub(crate) struct RestOfDelete {
 ///
 /// First this decides, and may return `None`. Then it changes pages, and
 /// never waits. If another index than the clustered one would have to wait,
-/// the caller has to go on with the [`RestOfDelete`], before anybody else
-/// can use the transaction. The caller has the turn of `trx`. The design is in
+/// the caller has to go on with the [`RestOfChange`], before anybody else can
+/// use the transaction. The caller has the turn of `trx`. The design is in
 /// `docs/design/update-without-waiting.md`.
 pub(crate) fn row_try_change(
     env: &RowEnv,
@@ -831,7 +842,7 @@ pub(crate) fn row_try_change(
     table: &Arc<RowTable>,
     pcur: &BtrPcur,
     update: Option<&Upd>,
-) -> Option<Result<Option<RestOfDelete>, (DbErr, TrxSavept)>> {
+) -> Option<Result<Option<RestOfChange>, (DbErr, TrxSavept)>> {
     let index = table.clust();
     let def = &index.def;
     if !index.is_unique()
@@ -839,12 +850,25 @@ pub(crate) fn row_try_change(
         || table.dict.zip_size() != 0
         || table.has_foreign_keys()
         || env.sys.dml_needed_delay() != 0
-        || update.is_some_and(|u| {
-            row_upd_changes_some_index_ord_field_binary(table, u)
+    {
+        return None;
+    }
+    // Does it change other indexes? The check for duplicates in a unique one
+    // can have to wait.
+    let changes_further = match update {
+        None => table.indexes.len() > 1,
+        Some(u) => row_upd_changes_some_index_ord_field_binary(table, u),
+    };
+    if let Some(u) = update
+        && changes_further
+        && table.indexes.iter().any(|i| {
+            i.is_unique()
+                && row_upd_changes_ord_field_binary(table, None, i, u)
         })
     {
         return None;
     }
+    let new = update;
     let update = update.map(|u| stored_update(index, u));
     let stack = env.io.pool_stack()?;
     // It is given back at the end.
@@ -908,7 +932,11 @@ pub(crate) fn row_try_change(
         None => (ModifyOp::DelMark, 0),
         Some(u) => {
             fields = u.fields.iter().map(|f| f.field_no).collect();
-            (ModifyOp::Update(&fields), UPD_NODE_NO_ORD_CHANGE)
+            let cmpl_info = match changes_further {
+                true => 0,
+                false => UPD_NODE_NO_ORD_CHANGE,
+            };
+            (ModifyOp::Update(&fields), cmpl_info)
         }
     };
     let savept = trx.savept_take();
@@ -952,42 +980,52 @@ pub(crate) fn row_try_change(
         Cow::Borrowed(_) => None,
     };
     let r = r.and(committed).and_then(|()| {
-        if update.is_some() || table.indexes.len() == 1 {
+        if !changes_further {
             return Ok(None);
         }
         let offsets = of_copy.unwrap_or(offsets);
         let rec = RecCopy { buf, origin, offsets };
-        let index_pos = try_mark_further(env, trx, table, &rec)?;
-        if index_pos == table.indexes.len() {
+        let Some(left) = try_change_further(env, trx, table, &rec, new)?
+        else {
             return Ok(None);
-        }
+        };
         // The ordinary way goes on with the whole row.
-        let row = try_row_build(table, &rec, None);
-        let (row, _) = row.map_err(|_| DbErr::Corruption)?;
-        let rest = Rest { index_pos, savept };
-        Ok(Some(RestOfDelete { row, rest }))
+        let node = UpdNode::rest_of_change(table, &rec, new, left, trx_id.0);
+        let node = node.map_err(|_| DbErr::Corruption)?;
+        Ok(Some(RestOfChange { node: Box::new(node), savept }))
     });
     Some(r.map_err(|e| (e, savept)))
 }
 
-/// The part of [`row_try_change`] after the clustered index, for a delete of
-/// the row `rec`. As in the ordinary way, each entry has a mini-transaction of
-/// its own. Returns the first index whose entry isn't marked, or the number of
-/// indexes.
-fn try_mark_further(
+/// The part of [`row_try_change`] after the clustered index, where the row was
+/// `rec`. As in the ordinary way, the mark of the old entry and the insert of
+/// the new one are mini-transactions of their own. Returns the first index in
+/// which something is left to do, and what.
+fn try_change_further(
     env: &RowEnv,
     trx: &Arc<Trx>,
     table: &Arc<RowTable>,
     rec: &RecCopy,
-) -> Result<usize, DbErr> {
+    update: Option<&Upd>,
+) -> Result<Option<(usize, EntryStep)>, DbErr> {
     let values = table.clust().values(rec)?;
+    // The row can have other values than those that the caller has read.
+    let has = |col_no, new: &DField| {
+        let pos = table.clust_pos(col_no);
+        pos.is_some_and(|i| values.get(i) == Ok(dfield_bytes(new)))
+    };
     let mut rt = RowTrx::new(trx, &env.sys, env.sys.lock_sys(), table);
+    rt.only_now = true;
     for (pos, index) in table.indexes.iter().enumerate().skip(1) {
-        if index.is_dropped() {
+        if index.is_dropped()
+            || update.is_some_and(|u| {
+                !row_upd_changes_ord_field_of(table, index, u, has)
+            })
+        {
             continue;
         }
         probe!(locked, NextIndex { pos });
-        let entry = row_build_index_entry_of_rec(table, &values, index)
+        let entry = row_build_index_entry_of_rec(table, &values, None, index)
             .ok_or(DbErr::Corruption)?;
         let r = env
             .io
@@ -995,10 +1033,26 @@ fn try_mark_further(
         match r {
             Some(Ok(_)) => {}
             Some(Err(e)) if e != DbErr::LockWait => return Err(e),
-            _ => return Ok(pos),
+            _ => return Ok(Some((pos, EntryStep::Old))),
+        }
+        if update.is_none() {
+            continue;
+        }
+        probe!(locked, NextEntry { pos });
+        let entry =
+            row_build_index_entry_of_rec(table, &values, update, index);
+        // The ordinary way returns the error.
+        let is_done = match entry {
+            Some(mut entry) => {
+                try_further_entry(env, &mut rt, index, &mut entry)?
+            }
+            None => false,
+        };
+        if !is_done {
+            return Ok(Some((pos, EntryStep::New)));
         }
     }
-    Ok(table.indexes.len())
+    Ok(None)
 }
 
 /// `ib_calc_diff` (without the NOT NULL check, which the API does): the

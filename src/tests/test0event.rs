@@ -239,6 +239,13 @@ pub(crate) struct NextIndex {
     pub(crate) pos: usize,
 }
 
+/// An update without waiting has marked the old entry in this index, and turns
+/// to the new one. It has no latch.
+#[derive(Debug, Clone)]
+pub(crate) struct NextEntry {
+    pub(crate) pos: usize,
+}
+
 /// A change of a row without waiting isn't in all indexes, or has failed. It
 /// has no latch, and nobody knows yet what is left to do.
 #[derive(Debug, Clone)]
