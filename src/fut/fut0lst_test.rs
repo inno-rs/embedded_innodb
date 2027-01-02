@@ -136,6 +136,11 @@ mod tests {
         flst_add_last(&mut m, S, BASE, b).unwrap();
         flst_remove(&mut m, S, BASE, a).unwrap();
         assert_eq!(flst_collect(&mut m, S, BASE).unwrap(), vec![b]);
+        let c = FilAddr::new(0, 500);
+        flst_add_first(&mut m, S, BASE, a).unwrap();
+        flst_insert_before(&mut m, S, BASE, c, b).unwrap();
+        assert_eq!(flst_collect(&mut m, S, BASE).unwrap(), vec![a, c, b]);
+        assert!(flst_validate(&mut m, S, BASE).unwrap());
     }
 
     #[test]

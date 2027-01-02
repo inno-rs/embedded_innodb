@@ -639,13 +639,18 @@ impl PageState {
 
     /// [`PageState::snapshot`] of the frame and, for a page of a
     /// compressed tablespace, its compressed image.
-    #[inline]
+    #[inline(always)]
     pub fn snapshot_zip(&mut self, frame: &[u8], zip: Option<&PageZipDes>) {
-        if self.before.is_none() && redo_verify() {
-            std::hint::cold_path();
-            let (frame, zip) = (frame.into(), zip.cloned());
-            self.before = Some(Box::new(Before { frame, zip }));
+        if redo_verify() && self.before.is_none() {
+            self.copy_before(frame, zip);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn copy_before(&mut self, frame: &[u8], zip: Option<&PageZipDes>) {
+        let (frame, zip) = (frame.into(), zip.cloned());
+        self.before = Some(Box::new(Before { frame, zip }));
     }
 }
 
@@ -1040,13 +1045,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     fn push(&mut self, g: PageGuard<'p>) -> Slot {
         let e = match g {
             PageGuard::Read(g) => MemoEntry::S(g),
-            PageGuard::Write(mut g) => {
-                let mut st =
-                    PageState { zip_size: g.zip_size(), ..Default::default() };
-                let (f, z) = g.page_and_zip_internal();
-                st.snapshot_zip(f, z.as_deref());
-                MemoEntry::X { g, st }
-            }
+            PageGuard::Write(g) => Self::latched_x(g),
         };
         self.memo.push(e);
         Slot(self.memo.len() - 1)
@@ -1359,14 +1358,14 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             }
         };
         let g = self.accessed(g)?;
-        self.memo.push(Self::created(g));
+        self.memo.push(Self::latched_x(g));
         Ok(Slot(self.memo.len() - 1))
     }
 
-    fn created(mut g: PageWriteGuard<'p>) -> MemoEntry<'p> {
-        let mut st =
-            PageState { zip_size: g.zip_size(), ..Default::default() };
+    fn latched_x(mut g: PageWriteGuard<'p>) -> MemoEntry<'p> {
         let (f, z) = g.page_and_zip_internal();
+        let zip_size = z.as_ref().map_or(0, |z| z.data.len());
+        let mut st = PageState { zip_size, ..Default::default() };
         st.snapshot_zip(f, z.as_deref());
         MemoEntry::X { g, st }
     }
@@ -1496,7 +1495,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         let at = self.find_new(id).expect("it is latched");
         let e = std::mem::replace(&mut self.memo[at], MemoEntry::Released);
         if let MemoEntry::New(new) = e {
-            self.memo[at] = Self::created(new.create());
+            self.memo[at] = Self::latched_x(new.create());
         }
         Ok(Slot(at))
     }
@@ -1692,7 +1691,13 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
                 // Not `as_mut`: the guard's dirty flag would demand a
                 // note_modification even if nothing is written; the memo's
                 // state tracks writes instead.
-                let (bytes, zip) = g.page_and_zip_internal();
+                // Nearly no page has a compressed image, and to look for it
+                // takes longer than all the rest.
+                debug_assert_eq!(st.zip_size, g.zip_size());
+                let (bytes, zip) = match st.zip_size {
+                    0 => (g.bytes_mut_internal(), None),
+                    _ => g.page_and_zip_internal(),
+                };
                 st.snapshot_zip(bytes, zip.as_deref());
                 (bytes, zip, st, id)
             }

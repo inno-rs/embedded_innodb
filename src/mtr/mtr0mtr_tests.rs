@@ -1218,6 +1218,43 @@ async fn index_latches_in_the_memo() {
     assert_eq!(c.index_latch(root), None);
 }
 
+/// The pages of a list were evicted since they were last used, and two of its
+/// nodes are in one page. The list and the log are the same as otherwise.
+#[tokio::test]
+async fn a_node_comes_first_in_a_list_of_evicted_pages() {
+    use crate::fut::fut0lst::{flst_add_first, flst_collect, flst_init};
+    let added = async |evict: bool| {
+        let env = Env::new();
+        let p = pool(&env);
+        let log = Recorder::new(&env);
+        let mut m = Mtr::new(&p, &log);
+        let base = FilAddr::new(1, 100);
+        waiting(&mut m, |io| flst_init(io, SPACE, base)).await.unwrap();
+        m.commit().await.unwrap();
+        let nodes = [(2, 200), (2, 300), (1, 400), (3, 200), (2, 400)];
+        let nodes = nodes.map(|(page, off)| FilAddr::new(page, off));
+        for &node in &nodes {
+            if evict {
+                p.flush_all().await.unwrap();
+                for n in 20..60 {
+                    m.get_s(pid(n)).await.unwrap();
+                    m.commit().await.unwrap();
+                }
+                assert!((1..4).all(|n| !p.peek(pid(n))));
+            }
+            waiting(&mut m, |io| flst_add_first(io, SPACE, base, node))
+                .await
+                .unwrap();
+            m.commit().await.unwrap();
+        }
+        let list = waiting(&mut m, |io| flst_collect(io, SPACE, base)).await;
+        assert!(list.unwrap().iter().eq(nodes.iter().rev()));
+        let groups = log.groups.lock().clone();
+        groups.into_iter().map(|g| g.2).collect::<Vec<_>>()
+    };
+    assert_eq!(added(true).await, added(false).await);
+}
+
 /// fsp and fut over the buffer pool: every mtr passes the redo self-check
 /// at commit, and replaying all committed groups from the initial (zero)
 /// file reproduces the page bodies in the pool (encode -> apply for
