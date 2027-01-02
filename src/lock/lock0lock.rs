@@ -388,17 +388,12 @@ impl LockInfo {
 }
 
 /// What a release has removed. It is dropped without the mutex.
+#[derive(Default)]
 struct Gone {
     trx: Option<TrxEntry>,
-    /// The locks, each with its queue if that was the last one in it.
-    locks: Vec<(Lock, Vec<LockId>)>,
-}
-
-impl Gone {
-    /// With room for the locks of a short transaction.
-    fn new() -> Self {
-        Gone { trx: None, locks: Vec::with_capacity(4) }
-    }
+    /// The locks of a short transaction, each with its queue if that was the
+    /// last one in it.
+    locks: [Option<(Lock, Option<Vec<LockId>>)>; 4],
 }
 
 /// Per-transaction lock state.
@@ -959,14 +954,19 @@ impl LockState {
 
     /// Removes a lock from its queue and the lock table, but not from the list
     /// of its transaction. Returns it, and its queue if that is gone, too.
-    fn unqueue(&mut self, id: LockId) -> (Lock, Vec<LockId>) {
+    fn unqueue(&mut self, id: LockId) -> (Lock, Option<Vec<LockId>>) {
         let take_out = |queue: &mut Vec<LockId>| {
+            // Mostly nobody else has a lock there.
+            if *queue == [id] {
+                queue.clear();
+                return true;
+            }
             let pos = queue.iter().position(|l| *l == id);
             queue.remove(pos.expect("lock in queue"));
             queue.is_empty()
         };
         let lock = self.locks.remove(&id).expect("lock id is live");
-        let mut rest = Vec::new();
+        let mut rest = None;
         match &lock.kind {
             LockKind::Rec { page_id, .. } => {
                 let Entry::Occupied(mut q) = self.rec_hash.entry(*page_id)
@@ -974,7 +974,7 @@ impl LockState {
                     unreachable!("page has locks");
                 };
                 if take_out(q.get_mut()) {
-                    rest = q.remove();
+                    rest = Some(q.remove());
                 }
             }
             LockKind::Table { table_id } => {
@@ -1589,17 +1589,19 @@ impl LockState {
         // transaction that waits can inherit others.
         let waits = |id: &&LockId| entry.wait_lock == Some(**id);
         let granted = entry.locks.iter().rev().filter(|id| !waits(id));
-        for id in entry.wait_lock.iter().chain(granted) {
+        for (i, id) in entry.wait_lock.iter().chain(granted).enumerate() {
             let (lock, queue) = self.unqueue(*id);
             if lock.is_rec() {
-                self.grant_waiters_on_page(lock.page_id());
+                // Who waits is in the queue.
+                if queue.is_none() {
+                    self.grant_waiters_on_page(lock.page_id());
+                }
             } else {
                 self.n_table_waits -= lock.is_wait() as usize;
                 self.grant_waiters_on_table(lock.table_id());
             }
-            // More of them would need more memory now.
-            if gone.locks.len() < gone.locks.capacity() {
-                gone.locks.push((lock, queue));
+            if let Some(place) = gone.locks.get_mut(i) {
+                *place = Some((lock, queue));
             }
         }
         // Wake a waiter that is still parked (a usage error, but do not
@@ -2767,7 +2769,11 @@ impl LockSys {
         if bug_is_planted(shuttle_tests::FORGOTTEN_LATE) {
             return shuttle_tests::release_and_forget_late(self, trx_id);
         }
-        let mut gone = Gone::new();
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::WAITER_MISSED) {
+            return shuttle_tests::release_after_an_old_look(self, trx_id);
+        }
+        let mut gone = Gone::default();
         self.shared.state.lock().release(trx_id, &mut gone);
     }
 
