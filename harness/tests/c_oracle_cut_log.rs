@@ -63,6 +63,7 @@ use innodb::{
         log0recv::{ScannedGroup, recv_scan_log},
         log0types::LOG_BLOCK_SIZE,
     },
+    tests::UPDATES_WITHOUT_WAITING,
 };
 use innodb_oracle::{
     ColAttr, ColType, Cursor, IbErr, LockMode, Oracle, SearchMode,
@@ -186,6 +187,15 @@ fn transactions() -> Vec<(Vec<Op>, bool)> {
             (1..=110).map(|i| Op::Update(i * 100, row(5000 + i, 0))).collect(),
             false,
         ),
+        // `v` changes, but not its length ([`SAME_LENGTH`]).
+        (
+            (1..=30).map(|i| Op::Update(i * 100, row(4240 + i, 0))).collect(),
+            true,
+        ),
+        (
+            (1..=30).map(|i| Op::Update(i * 100, row(4480 + i, 0))).collect(),
+            false,
+        ),
         // Pages get empty, and long values are freed by the purge.
         (
             (20..=120)
@@ -196,6 +206,11 @@ fn transactions() -> Vec<(Vec<Op>, bool)> {
         ),
     ]
 }
+
+/// The numbers of the transactions whose updates keep the length of each row.
+/// Our engine changes the record and the entry in `v_idx` without waiting then,
+/// but not in a compressed table.
+const SAME_LENGTH: [usize; 2] = [6, 7];
 
 /// The steps of the workload: each transaction on each table.
 fn steps() -> Vec<(usize, Vec<Op>, bool)> {
@@ -499,8 +514,21 @@ async fn r_work(dir: &Path) {
     let srv = e.srv().unwrap().clone();
     srv.log.make_checkpoint_at(&srv.stack.pool, None, true).await.unwrap();
     copy_dir(dir, &dir.with_extension("before"));
-    for (t, ops, commit) in steps() {
+    for (i, (t, ops, commit)) in steps().into_iter().enumerate() {
+        let before = UPDATES_WITHOUT_WAITING.load(Ordering::Relaxed);
         r_transaction(&e, t, &ops, commit).await.unwrap();
+        let n = UPDATES_WITHOUT_WAITING.load(Ordering::Relaxed) - before;
+        println!(
+            "step {i}, {}: {n} of {} without waiting",
+            table(t),
+            ops.len()
+        );
+        let can = SAME_LENGTH.contains(&(i / TABLES.len()))
+            && !matches!(TABLES[t].1, TableFormat::Compressed);
+        // Purge can be in the way of some.
+        let least = if can { ops.len() / 2 } else { 0 };
+        let most = if can { ops.len() } else { 0 };
+        assert!((least..=most).contains(&(n as usize)), "step {i}: {n}");
         if commit {
             println!("COMMIT {}", srv.log.get_lsn());
         }
