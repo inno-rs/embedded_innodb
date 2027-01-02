@@ -1376,25 +1376,35 @@ evict more pages than it removes frames. A free descriptor keeps its last image 
 it when it takes the descriptor.
 
 **Limits.** The largest size is `max_frames`. The smallest is `min_frames`, or `n_frames` if the pool has
-started smaller, as in tests. `min_frames` is 64 by default and can't be less: a mini-transaction can't go
-on without its pages, and it waits for a new one while it holds the others. In the tests of the API no
+started smaller, as in tests. `min_frames` is 64 by default and can't be less: a mini-transaction needs
+all of its pages in the pool at once. It waits for them one after the other without latches, and those that
+it has waited for stay pinned meanwhile. In the tests of the API no
 mini-transaction of a running engine had more than 12 pages latched. Another one can run inside a read, to
 merge the insert buffer. So 64 pages are enough for a few tasks at the same time. Only the creation of a
 database holds more pages at once (173), and that is over before anybody can resize the pool. With many
 tasks a pool of 64 pages can be too small. They then get `OutOfMemory`, as in a pool that began with this
 size.
 
-**Too few pages for many tasks (#738).** A mini-transaction that has changed a page can't give up, so it
-waits for a free frame as long as it takes. If such ones wait for each other's frames, nobody goes on.
-Tasks that wait for a latch of one of them keep their frames, too, because that wait has no time limit.
-In a simulation this happened with 8 to 16 free frames and 8 to 16 tasks, in both page formats, with
-`HashPool` and `VmPool`. A typical pair: a merge holds a leaf and an ibuf page and wants the bitmap page,
-while another one holds an undo page and the space header and wants the frame of a new page.
+**Too few pages for many tasks (#738).** Nobody waits with a page latched, except a merge of the insert buffer,
+which keeps the page that was just read. What counts are pins: an operation keeps up to 16 pages that it
+has waited for in the pool (`MAX_KEPT`), also while it waits for the next one, and pinned pages can't be
+evicted. If it waits for a frame itself and nothing can be evicted, it gives up its pins first. But while it
+waits for a page that is being read, it keeps them. That read can merge entries of the insert buffer, and
+then it needs frames for other pages. If all frames are pinned, latched or being read, it gets none.
 
-The smallest pool that a user can set has 5 MiB, 320 pages. There it takes at least about 30 tasks by
-arithmetic (320 / 11), and 80 to 100 with the 3 or 4 pages that those who waited held on average, all in the
-middle of a change at the same moment. It was measured in the simulation (`HashPool`), where each task
-split pages of its own table in step with the others:
+This ends after `alloc_wait`, 10 s: the merge fails with `OutOfMemory`, the page leaves the pool, and the
+operation that has started the read gives up its pins and tries again. So the caller sees a pause of 10 s,
+or several in a row, and the log says "insert buffer merge failed". An operation gets `OutOfMemory` only if
+it has no pins to give up, or has given them up 100 times already.
+
+The smallest pool that a user can set has 5 MiB, 320 pages. There it takes at least about 19 operations by
+arithmetic (320 / 17), all with 16 pins and a page that is being read at the same moment. This follows from
+the code and wasn't measured.
+
+The numbers below are older than the steps of `synchronous-core.md`. At that time, mini-transactions kept
+their latches while they waited, and one that had changed a page waited for a free frame as long as it took.
+It was measured in the simulation (`HashPool`), where each task split pages of its own table in step with the
+others:
 
 | Tasks | Transactions that failed | Waits of more than 10 s after a change |
 |---|---|---|
