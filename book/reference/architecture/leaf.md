@@ -58,7 +58,12 @@ Both formats are supported, **redundant** (old-style, 6 extra bytes) and
 **compact**. A record is a byte slice, normally the page frame, and the offset of
 the record's origin in it. The slice borrows from the page guard, so a record can
 never outlive the latch protecting its page. `rec_get_offsets` parses a record with
-its index definition (`IndexDef`) and checks all bounds.
+its index definition (`IndexDef`) and checks all bounds. In a record without SQL NULL,
+a field ends behind the fixed lengths and the variable lengths up to it. So the index
+definition of a table notes the sums of the fixed lengths (`FixedLens`), and only the
+fields of variable length are looked at one by one. 1.0.6 looks at every field. A
+record with SQL NULL and a node pointer are still read that way here, too, and test
+builds read each other record both ways and compare.
 
 `src/rem/rem0key.rs` encodes key columns so that they can be compared as plain
 bytes; see [Normalized keys](normalized-keys.md).

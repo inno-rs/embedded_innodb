@@ -262,6 +262,7 @@ impl RowIndex {
         def.restore = restore;
         def.format_zip =
             table.format() >= crate::dict::dict0mem::DICT_TF_FORMAT_ZIP;
+        def.note_fixed_lens();
         let col_nos = index.fields.iter().map(|f| f.col().ind).collect();
         let stored_keys = StoredKeys::of(&keys, comp);
         RowIndex { dict: index, def, keys, col_nos, stored_keys }

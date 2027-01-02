@@ -5,8 +5,8 @@ mod tests {
 
     use crate::{
         data::data0types::{
-            DATA_BINARY, DATA_NOT_NULL, DATA_SYS_CHILD, DFieldBuilder, DTuple,
-            DType,
+            DATA_BINARY, DATA_BLOB, DATA_FIXBINARY, DATA_NOT_NULL,
+            DATA_SYS_CHILD, DFieldBuilder, DTuple, DType,
         },
         innodb::innodb0types::UNIV_SQL_NULL,
         rem::{
@@ -16,7 +16,10 @@ mod tests {
                 IndexDef,
             },
         },
-        tests::test0utils::{kv_index, kv_tuple},
+        tests::{
+            test0rules::{Plant, plant},
+            test0utils::{kv_index, kv_tuple},
+        },
     };
 
     fn convert(index: &IndexDef, t: &DTuple) -> (Vec<u8>, usize) {
@@ -459,5 +462,163 @@ mod tests {
         assert!(copy(whole.len(), n).is_err());
         assert!(copy(whole.len() - 3, 2).is_err());
         assert!(copy(whole.len() - 2, 2).is_ok());
+    }
+
+    /// Reads records with the fields `kinds`: with each number of fields, with
+    /// SQL NULL in the fields that `nulls` has a bit for, with external fields
+    /// and as node pointers. Each field must be the one that was written.
+    fn check_ends(kinds: &[usize], nulls: u32, comp: bool) {
+        let fields: Vec<_> = kinds
+            .iter()
+            .map(|kind| {
+                let not_null = DATA_NOT_NULL as u32;
+                let (mtype, prtype, len) = [
+                    (DATA_FIXBINARY, 0, 4),
+                    (DATA_FIXBINARY, not_null, 7),
+                    (DATA_BINARY, 0, 200),
+                    (DATA_BLOB, 0, 0),
+                    (DATA_BINARY, not_null, 300),
+                ][*kind];
+                FieldDef::new(mtype as u16, prtype, len, comp)
+            })
+            .collect();
+        let n = fields.len();
+        // A secondary index: all of its fields are in the node pointers.
+        let plain = IndexDef::new(7, 0, 3, comp, 0, n, fields);
+        let mut index = plain.clone();
+        index.note_fixed_lens();
+        for (is_node_ptr, external) in
+            [(false, false), (false, true), (true, false)]
+        {
+            let mut t = DTuple::new(n + usize::from(is_node_ptr));
+            let mut n_ext = 0;
+            for i in 0..n {
+                let f = &plain.fields[i];
+                let is_ext = external && f.mtype as usize == DATA_BLOB;
+                let len = match f.fixed_len {
+                    _ if is_ext => 20 + i,
+                    0 if f.is_big() && i % 2 == 0 => 130 + i,
+                    0 => 3 * i,
+                    len => len as usize,
+                };
+                let is_null = f.nullable() && nulls >> i & 1 != 0;
+                n_ext += usize::from(is_ext && !is_null);
+                let data = vec![i as u8 + 1; if is_null { 0 } else { len }];
+                t.fields[i] = DFieldBuilder::default()
+                    .len(if is_null { UNIV_SQL_NULL } else { len })
+                    .data(data)
+                    .ext(is_ext && !is_null)
+                    .dtype(f.dtype())
+                    .build()
+                    .unwrap();
+            }
+            if is_node_ptr {
+                t.fields[n] =
+                    node_ptr(&kv_index(true), 0, 77).fields.swap_remove(1);
+                t.info_bits = REC_STATUS_NODE_PTR as usize;
+            }
+            let (b, rec) =
+                rec_convert_dtuple_to_owned(&plain, &t, n_ext).unwrap();
+            let case = format!("{kinds:?} {nulls:b} {is_node_ptr} {external}");
+            for n_limit in (0..=t.n_fields).chain([usize::MAX]) {
+                let get = |index| rec_get_offsets(&b, rec, index, n_limit);
+                let offsets = get(&index);
+                assert_eq!(offsets, get(&plain), "{case} {n_limit}");
+                let Ok(offsets) = offsets else { continue };
+                for i in 0..offsets.n_fields() {
+                    let f = &t.fields[i];
+                    let want = (!f.dfield_is_null()).then_some(&f.data[..]);
+                    let got = rec_get_nth_field(&b, rec, &offsets, i);
+                    assert_eq!(got, want, "{case} field {i}");
+                    assert_eq!(offsets.nth_extern(i), f.ext, "{case} {i}");
+                }
+            }
+            let sizes = |index| rec_get_sizes(&b, rec, index, 0).unwrap();
+            let (new, old) = (sizes(&index), sizes(&plain));
+            assert_eq!((new.size, new.extra), (old.size, old.extra), "{case}");
+            assert_eq!(new.size, b.len(), "{case}");
+        }
+    }
+
+    /// The ends of the fields are right wherever a field of variable length or
+    /// SQL NULL is.
+    #[rstest]
+    fn ends_of_fields(#[values(false, true)] comp: bool) {
+        for n in 1..=4 {
+            for layout in 0..5usize.pow(n) {
+                let kinds: Vec<_> =
+                    (0..n).map(|i| layout / 5usize.pow(i) % 5).collect();
+                for nulls in 0..1 << n {
+                    check_ends(&kinds, nulls, comp);
+                }
+            }
+        }
+        // More than one byte of NULL bits.
+        let kinds = [1, 0, 0, 2, 0, 0, 0, 3, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 4];
+        check_ends(&kinds, 0, comp);
+        for i in 0..kinds.len() {
+            check_ends(&kinds, 1 << i, comp);
+            check_ends(&kinds, 1 << i | 1 << 11, comp);
+        }
+    }
+
+    /// The test before notices a NULL that isn't seen.
+    #[test]
+    fn a_null_that_is_not_seen_is_found() {
+        plant(Some(Plant::NullNotSeen));
+        let found =
+            std::panic::catch_unwind(|| check_ends(&[1, 0, 1], 2, true));
+        plant(None);
+        assert!(found.is_err());
+    }
+
+    /// The same for a record that lacks its first bytes, also if it is damaged.
+    #[test]
+    fn ends_of_fields_with_left_out_bytes() {
+        let fields = vec![
+            FieldDef::encoded(4),
+            FieldDef::encoded(0),
+            FieldDef::encoded(4),
+            FieldDef::new(DATA_FIXBINARY as u16, 0, 6, true),
+            FieldDef::new(DATA_BINARY as u16, 0, 300, true),
+            FieldDef::new(DATA_FIXBINARY as u16, 0, 5, true),
+        ];
+        let flags = DICT_NORMALIZED | DICT_CLUSTERED | DICT_UNIQUE;
+        let plain = IndexDef::new(7, 0, 3, true, flags, 3, fields);
+        let mut index = plain.clone();
+        index.note_fixed_lens();
+        let data = [4, 5, 4, 6, 200, 5];
+        for null in 3..7 {
+            let mut t = DTuple::new(6);
+            for (i, len) in data.into_iter().enumerate() {
+                let is_null = i == null;
+                t.fields[i] = DFieldBuilder::default()
+                    .len(if is_null { UNIV_SQL_NULL } else { len })
+                    .data(vec![i as u8; if is_null { 0 } else { len }])
+                    .dtype(plain.fields[i].dtype())
+                    .build()
+                    .unwrap();
+            }
+            let (whole, rec) = convert(&plain, &t);
+            for left_out in 0..=13 {
+                let b = [&whole[..rec], &whole[rec + left_out..]].concat();
+                let same = |b: &[u8]| {
+                    let get = |index| {
+                        let n = usize::MAX;
+                        rec_get_offsets_left_out(b, rec, index, n, left_out)
+                    };
+                    assert_eq!(get(&index), get(&plain));
+                    get(&index).is_ok()
+                };
+                assert!(same(&b));
+                for i in 0..rec {
+                    for x in 1..=u8::MAX {
+                        let mut b = b.clone();
+                        b[i] ^= x;
+                        same(&b);
+                    }
+                }
+            }
+        }
     }
 }

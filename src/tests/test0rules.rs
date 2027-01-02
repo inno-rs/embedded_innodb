@@ -486,6 +486,8 @@ pub enum Plant {
     DiscardOpensGap,
     /// A search forgets the match with the upper limit on the pages above.
     UpperLimitForgotten,
+    /// A record is read as if it had no SQL NULL.
+    NullNotSeen,
 }
 
 thread_local! {

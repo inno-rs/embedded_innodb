@@ -266,6 +266,30 @@ impl Clone for LogDescCell {
     }
 }
 
+/// What is the same in all records of an index without SQL NULL. A field ends
+/// behind the fixed lengths up to it and the variable ones up to it.
+#[derive(Clone, Debug)]
+pub(crate) struct FixedLens {
+    /// The sum of the fixed lengths up to each field.
+    pub(crate) sums: Box<[u32]>,
+    /// The fields of variable length, and whether each is [`FieldDef::is_big`].
+    pub(crate) variable: Box<[(usize, bool)]>,
+}
+
+impl FixedLens {
+    fn of(fields: &[FieldDef]) -> Self {
+        let sums = fields.iter().scan(0, |sum, f| {
+            *sum += u32::from(f.fixed_len);
+            Some(*sum)
+        });
+        let variable = fields.iter().enumerate();
+        let variable = variable
+            .filter(|(_, f)| f.fixed_len == 0)
+            .map(|(i, f)| (i, f.is_big()));
+        FixedLens { sums: sums.collect(), variable: variable.collect() }
+    }
+}
+
 /// The record descriptor: the part of `dict_index_t` the record, page and
 /// B-tree layers use.
 #[derive(Clone, Debug)]
@@ -302,6 +326,8 @@ pub struct IndexDef {
     pub latch: TreeLatchCell,
     /// The description of the fields in the log.
     pub log_desc: LogDescCell,
+    /// Only for an index that stays ([`Self::note_fixed_lens`]).
+    pub(crate) fixed_lens: Option<FixedLens>,
 }
 
 impl IndexDef {
@@ -332,7 +358,15 @@ impl IndexDef {
             segs: TreeSegsCell::default(),
             latch: TreeLatchCell::default(),
             log_desc: LogDescCell::default(),
+            fixed_lens: None,
         }
+    }
+
+    /// Notes what makes it faster to read many records. After this, the fields
+    /// must not change any more. A description for a single record, such as one
+    /// from the log, does without.
+    pub(crate) fn note_fixed_lens(&mut self) {
+        self.fixed_lens = Some(FixedLens::of(&self.fields));
     }
 
     /// `dict_index_is_clust`.

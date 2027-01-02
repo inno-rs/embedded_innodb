@@ -45,10 +45,13 @@ use crate::{
     data::data0types::{DATA_BLOB, DField, DTuple},
     innodb::innodb0types::{DbErr, UNIV_PAGE_SIZE, UNIV_SQL_NULL},
     rem::rem0types::{
-        IndexDef, REC_MAX_INDEX_COL_LEN, REC_MAX_N_FIELDS,
+        FixedLens, IndexDef, REC_MAX_INDEX_COL_LEN, REC_MAX_N_FIELDS,
         dtype_get_fixed_size_low,
     },
 };
+
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 
 /// `REC_INFO_MIN_REC_FLAG`: set on the first record of the leftmost page
 /// of each non-leaf level.
@@ -684,6 +687,8 @@ trait Ends {
     /// `n` ends will come.
     fn expect(&mut self, n: usize);
     fn add(&mut self, end: u32);
+    /// Adds each of `ends`, plus `shift`.
+    fn add_shifted(&mut self, ends: &[u32], shift: u32);
 }
 
 impl Ends for Vec<u32> {
@@ -694,6 +699,11 @@ impl Ends for Vec<u32> {
     #[inline]
     fn add(&mut self, end: u32) {
         self.push(end);
+    }
+
+    #[inline]
+    fn add_shifted(&mut self, ends: &[u32], shift: u32) {
+        self.extend(ends.iter().map(|end| end + shift));
     }
 }
 
@@ -707,6 +717,13 @@ impl Ends for LastEnds {
     #[inline]
     fn add(&mut self, end: u32) {
         self.0 = [self.0[1], end];
+    }
+
+    #[inline]
+    fn add_shifted(&mut self, ends: &[u32], shift: u32) {
+        for end in &ends[ends.len().saturating_sub(2)..] {
+            self.add(end + shift);
+        }
     }
 }
 
@@ -738,12 +755,98 @@ fn rec_ends_comp(
         _ => return Err(DbErr::Corruption),
     };
     let n = n_all.min(n_limit);
+    ends.expect(n);
+    // Node pointers have few fields.
+    let fixed = index.fixed_lens.as_ref().filter(|_| node_ptr_field.is_none());
+    let Some(fixed) = fixed else {
+        return ends_one_by_one(b, rec, index, n, node_ptr_field, ends);
+    };
+    let nulls_end = rec - REC_N_NEW_EXTRA_BYTES;
+    let has_no_null = nulls_end
+        .checked_sub(index.n_nullable.div_ceil(8))
+        .is_some_and(|from| b[from..nulls_end].iter().all(|&x| x == 0));
+    #[cfg(test)]
+    let has_no_null = has_no_null || is_planted(Plant::NullNotSeen);
+    if !has_no_null {
+        return ends_one_by_one(b, rec, index, n, None, ends);
+    }
+    #[cfg(debug_assertions)]
+    {
+        let (mut quick, mut one_by_one) = (Vec::new(), Vec::new());
+        let a = ends_without_null(b, rec, index, fixed, n, &mut quick);
+        let b = ends_one_by_one(b, rec, index, n, None, &mut one_by_one);
+        assert_eq!((a, quick), (b, one_by_one), "ends of the fields");
+    }
+    ends_without_null(b, rec, index, fixed, n, ends)
+}
+
+/// [`rec_ends_comp`] for the first `n` fields of an ordinary record without SQL
+/// NULL. It looks only at the fields of variable length.
+#[inline]
+fn ends_without_null(
+    b: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    fixed: &FixedLens,
+    n: usize,
+    ends: &mut impl Ends,
+) -> Result<(usize, bool), DbErr> {
+    let mut lens = rec as isize
+        - (REC_N_NEW_EXTRA_BYTES + 1 + index.n_nullable.div_ceil(8)) as isize;
+    let sums = &fixed.sums[..n];
+    // The sum of the variable lengths so far, and the next field.
+    let (mut variable, mut next) = (0, 0);
+    let mut any_ext = false;
+    for &(i, is_big) in &fixed.variable {
+        if i >= n {
+            break;
+        }
+        ends.add_shifted(&sums[next..i], variable);
+        let (len, is_ext) = var_len(b, &mut lens, is_big)?;
+        variable += len;
+        let end = sums[i] + variable;
+        ends.add(if is_ext { end | OFFS_EXTERNAL } else { end });
+        any_ext |= is_ext;
+        next = i + 1;
+    }
+    ends.add_shifted(&sums[next..], variable);
+    let extra = (rec as isize - (lens + 1)) as usize;
+    Ok((extra, any_ext))
+}
+
+/// The length of a field of variable length, which is at `lens`, and whether it
+/// is stored externally. `lens` goes on to the next length. For `is_big`, see
+/// `FieldDef::is_big`.
+#[inline]
+fn var_len(
+    b: &[u8],
+    lens: &mut isize,
+    is_big: bool,
+) -> Result<(u32, bool), DbErr> {
+    let len = byte_at(b, *lens)? as u32;
+    *lens -= 1;
+    if !is_big || len & 0x80 == 0 {
+        return Ok((len, false));
+    }
+    let len = (len << 8) | byte_at(b, *lens)? as u32;
+    *lens -= 1;
+    Ok((len & 0x3FFF, len & 0x4000 != 0))
+}
+
+/// [`rec_ends_comp`] for the first `n` fields of any record.
+fn ends_one_by_one(
+    b: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    n: usize,
+    node_ptr_field: Option<usize>,
+    ends: &mut impl Ends,
+) -> Result<(usize, bool), DbErr> {
     let mut nulls = rec as isize - (REC_N_NEW_EXTRA_BYTES as isize + 1);
     let mut lens = nulls - index.n_nullable.div_ceil(8) as isize;
     let mut offs: u32 = 0;
     let mut null_mask: u32 = 1;
     let mut any_ext = false;
-    ends.expect(n);
     for i in 0..n {
         if Some(i) == node_ptr_field {
             offs += REC_NODE_PTR_SIZE as u32;
@@ -764,25 +867,17 @@ fn rec_ends_comp(
             }
         }
         if field.fixed_len == 0 {
-            let mut len = byte_at(b, lens)? as u32;
-            lens -= 1;
-            if field.is_big() && len & 0x80 != 0 {
-                len = (len << 8) | byte_at(b, lens)? as u32;
-                lens -= 1;
-                offs += len & 0x3FFF;
-                if len & 0x4000 != 0 {
-                    if node_ptr_field.is_some() {
-                        // Node pointers never contain external fields.
-                        return Err(DbErr::Corruption);
-                    }
-                    any_ext = true;
-                    ends.add(offs | OFFS_EXTERNAL);
-                } else {
-                    ends.add(offs);
+            let (len, is_ext) = var_len(b, &mut lens, field.is_big())?;
+            offs += len;
+            if is_ext {
+                if node_ptr_field.is_some() {
+                    // Node pointers never contain external fields.
+                    return Err(DbErr::Corruption);
                 }
+                any_ext = true;
+                ends.add(offs | OFFS_EXTERNAL);
                 continue;
             }
-            offs += len;
         } else {
             offs += field.fixed_len as u32;
         }
