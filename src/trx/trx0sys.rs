@@ -738,6 +738,10 @@ impl TrxSysState {
     /// Puts a commit into the commit log. Commits come in LSN order from
     /// one rollback segment, whose mutex the caller holds.
     pub(crate) fn log_commit(&mut self, entry: CommitEntry) {
+        if self.commit_log.back().is_none_or(|last| last.lsn < entry.lsn) {
+            self.commit_log.push_back(entry);
+            return;
+        }
         let i = self.commit_log.partition_point(|e| e.lsn < entry.lsn);
         self.commit_log.insert(i, entry);
     }
