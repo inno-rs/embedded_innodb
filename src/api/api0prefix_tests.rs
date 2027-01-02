@@ -1404,3 +1404,84 @@ fn a_forgotten_match_lets_a_duplicate_in() {
         a_duplicate_on_the_next_leaf(PageFormat::Plain, KeyFormat::Normalized)
     });
 }
+
+/// Rows with SQL NULL and with a long value in each place are read as they were
+/// written, in each format. So are those of a new table with the name of an old
+/// one, and other columns.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_with_null_in_each_place(
+    #[values(PageFormat::Plain, PageFormat::Prefix, PageFormat::Truncated)]
+    page: PageFormat,
+    #[values(TblFmt::Redundant, TblFmt::Compact)] format: TblFmt,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path(), page, KeyFormat::Normalized).await;
+    // `i` and `v` are columns of fixed and of variable length, `b` is a BLOB.
+    for cols in ["iivib", "vbii", "biiv", "iiii"] {
+        let mut s = TableSchema::new("db/t", format, 0).unwrap();
+        let attr = ColAttr::UNSIGNED | ColAttr::NOT_NULL;
+        s.add_col("id", ColType::Int, attr, 0, 4).unwrap();
+        for (i, col) in cols.chars().enumerate() {
+            let name = format!("c{i}");
+            match col {
+                'i' => s.add_col(&name, ColType::Int, ColAttr::NONE, 0, 4),
+                'v' => {
+                    s.add_col(&name, ColType::Varbinary, ColAttr::NONE, 0, 90)
+                }
+                _ => s.add_blob_col(&name),
+            }
+            .unwrap();
+        }
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("id", 0).unwrap();
+        pk.set_clustered();
+        create(&e, &s).await.unwrap();
+        for (i, col) in cols.chars().enumerate() {
+            let prefix = if col == 'b' { 20 } else { 0 };
+            let (name, col) = (format!("k{i}"), format!("c{i}"));
+            create_index(&e, "db/t", &name, &col, prefix).await.unwrap();
+        }
+
+        let value = |id: u32, i: usize| {
+            let len = match cols.as_bytes()[i] {
+                b'i' => 4,
+                b'v' => id as usize % 90,
+                _ if id % 64 == 0 => 20_000,
+                _ => id as usize % 300,
+            };
+            (id >> i & 1 == 0).then(|| vec![id as u8; len])
+        };
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        for id in 0..600 {
+            let mut row = c.clust_read_tuple_create();
+            row.write_u32(0, id).unwrap();
+            for i in 0..cols.len() {
+                row.col_set_value(i + 1, value(id, i).as_deref()).unwrap();
+            }
+            c.insert_row(&row).await.unwrap();
+        }
+        c.first().await.unwrap();
+        for id in 0..600 {
+            let mut row = c.clust_read_tuple_create();
+            c.read_row(&mut row).await.unwrap();
+            assert_eq!(row.read_u32(0).unwrap(), Some(id));
+            for i in 0..cols.len() {
+                let got = row.col_get_value(i + 1).unwrap();
+                assert!(got == value(id, i).as_deref(), "{cols} {id} {i}");
+            }
+            assert_eq!(c.next().await.is_ok(), id < 599);
+        }
+        drop(c);
+        trx.commit().await.unwrap();
+        // This checks the trees.
+        assert_eq!(types(&e, "db/t").await.len(), cols.len() + 1);
+
+        let trx = exclusive(&e).await;
+        trx.table_drop("db/t").await.unwrap();
+        trx.commit().await.unwrap();
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
