@@ -723,10 +723,13 @@ fn recovery_writes_pages_that_only_the_page_cache_has() {
 /// fits. The file system can't reserve space for files, so only the write of a
 /// page finds out, and it can write a part of the page. The log goes on, no checkpoint passes
 /// the pages, and there can be space again, now or after a restart.
-fn fill_the_disk(doublewrite: bool) {
+fn fill_the_disk(doublewrite: bool, quota: bool) {
     Machine::run_on_sparse_files(|mut m| {
         m.doublewrite = doublewrite;
         let m = if doublewrite { m } else { m.new_disk() };
+        if quota {
+            m.disk.full_by_quota();
+        }
         let mut rows = Rows::default();
         let mut id = 0;
         for n in (0..).step_by(3) {
@@ -773,14 +776,20 @@ fn fill_the_disk(doublewrite: bool) {
 
 #[test]
 fn the_disk_is_full() {
-    fill_the_disk(true);
+    fill_the_disk(true, false);
+}
+
+/// An exceeded quota is the same to the engine.
+#[test]
+fn the_quota_is_exceeded() {
+    fill_the_disk(true, true);
 }
 
 /// Then a part of a page can have no copy, as if another batch had used the
 /// doublewrite buffer meanwhile. The log has all of such a page.
 #[test]
 fn the_disk_is_full_without_copies() {
-    fill_the_disk(false);
+    fill_the_disk(false, false);
 }
 
 /// The same on a file system that never writes in place, so that a page that

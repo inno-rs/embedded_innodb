@@ -23,7 +23,7 @@ The most common ones for API users:
 | `DB_SUCCESS` | the call succeeded |
 | `DB_ERROR` | generic failure, and every I/O error except a full disk |
 | `DB_OUT_OF_MEMORY` | allocation failed, or [the buffer pool is too small](c-abi.md#the-size-of-the-buffer-pool) for so many tasks |
-| `DB_OUT_OF_FILE_SPACE` | the disk is full, or a tablespace could not be extended. No restart is needed once there is space. |
+| `DB_OUT_OF_FILE_SPACE` | the disk is full, the disk quota of the user is exceeded, or a tablespace could not be extended. No restart is needed once there is space. |
 | `DB_LOCK_WAIT` | internal: the thread must wait for a lock |
 | `DB_DEADLOCK` | the transaction was chosen as a deadlock victim and rolled back |
 | `DB_LOCK_WAIT_TIMEOUT` | a lock wait exceeded the configured timeout |

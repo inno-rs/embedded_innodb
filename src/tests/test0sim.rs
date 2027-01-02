@@ -476,6 +476,8 @@ struct State {
     /// Then an old block needs space too, as on a file system that never
     /// writes in place.
     copies_on_write: bool,
+    /// The error of an operation that finds no space.
+    full_error: libc::c_int,
     cached: BTreeMap<PathBuf, Cached>,
 }
 
@@ -587,6 +589,7 @@ impl Disk {
                 n_errors: 0,
                 log_failed_at: None,
                 full: None,
+                full_error: libc::ENOSPC,
                 copies_on_write: false,
                 cached: BTreeMap::new(),
                 replaced: None,
@@ -766,6 +769,12 @@ impl Disk {
     pub(crate) fn fill_with_copies(&self, file: &str, n: u64) {
         self.fill(file, n);
         self.0.st.lock().copies_on_write = true;
+    }
+
+    /// From now on a full disk fails as if the quota of the user were
+    /// exceeded.
+    pub(crate) fn full_by_quota(&self) {
+        self.0.st.lock().full_error = libc::EDQUOT;
     }
 
     /// Lets a few random operations fail, or the disk be full for a while.
@@ -1462,7 +1471,8 @@ impl Handle {
             }
             if let Some((_, left)) = &mut space {
                 if *left == 0 {
-                    let e = st.error("set_len", &self.path, libc::ENOSPC);
+                    let code = st.full_error;
+                    let e = st.error("set_len", &self.path, code);
                     return (len.max(n * BLOCK as u64), Err(e));
                 }
                 *left -= 1;
@@ -1487,7 +1497,8 @@ impl Handle {
             {
                 if *left == 0 {
                     let fits = (n * BLOCK as u64).saturating_sub(offset);
-                    let e = st.error("write", &self.path, libc::ENOSPC);
+                    let code = st.full_error;
+                    let e = st.error("write", &self.path, code);
                     return (fits as usize, Err(e));
                 }
                 *left -= 1;

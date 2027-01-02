@@ -39,7 +39,8 @@ pub enum OsErrorKind {
     NotFound,
     /// The file already exists (`OS_FILE_ALREADY_EXISTS`).
     AlreadyExists,
-    /// The device is full (`OS_FILE_DISK_FULL`).
+    /// The device is full (`OS_FILE_DISK_FULL`), or the user may not use more
+    /// of it.
     DiskFull,
     /// Permission denied.
     AccessDenied,
@@ -78,7 +79,9 @@ impl OsError {
             io::ErrorKind::PermissionDenied => OsErrorKind::AccessDenied,
             io::ErrorKind::UnexpectedEof => OsErrorKind::ShortRead,
             io::ErrorKind::WriteZero => OsErrorKind::ShortWrite,
-            io::ErrorKind::StorageFull => OsErrorKind::DiskFull,
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+                OsErrorKind::DiskFull
+            }
             _ => OsErrorKind::Other,
         };
         Self { kind, op, path: path.to_path_buf(), source }
