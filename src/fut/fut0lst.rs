@@ -502,7 +502,8 @@ pub fn flst_insert_before<P: FilePages + ?Sized>(
     insert_before(io, space, base, len, node2, node3)
 }
 
-/// [`flst_insert_before`] in a list with `len` nodes.
+/// [`flst_insert_before`] in a list with `len` nodes, whose base node the
+/// caller has read.
 fn insert_before<P: FilePages + ?Sized>(
     io: &mut P,
     space: SpaceId,
@@ -515,7 +516,7 @@ fn insert_before<P: FilePages + ?Sized>(
         return Err(DbErr::Corruption.into());
     }
     let node1 = flst_get_prev_addr(io, space, node3)?;
-    latch_nodes(io, space, &[node2, node1, base])?;
+    latch_nodes(io, space, &[node2, node1])?;
     write_node(io, space, node2, node1, node3)?;
     if !node1.is_null() {
         write_addr(io, space, node1, FLST_NEXT, node2)?;
