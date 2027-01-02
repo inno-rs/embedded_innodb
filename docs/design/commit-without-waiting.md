@@ -106,6 +106,9 @@ The check looks at the locks behind ours. Only these can wait for it, because a 
 
 This part doesn't depend on the rest, so it is a commit of its own, and the first one.
 
+Later the locks on records got something similar: if a lock is the only one in the queue of its page, the queue is taken out as a whole, and
+nobody is looked for who waits in it.
+
 ## What it saves
 
 Counted with callgrind, for a transaction that inserts one row, with one client and `flush_log_at_trx_commit=2`. Both versions have the shorter release

@@ -514,7 +514,7 @@ pub(super) fn release_and_forget_late(sys: &LockSys, trx_id: TrxId) {
     let Some(e) = st.trxs.get_mut(&trx_id) else { return };
     // This one has no memory.
     let t = std::mem::replace(&mut e.trx, Arc::new(TrxById(trx_id.0)));
-    st.release(trx_id, &mut Gone::new());
+    st.release(trx_id, &mut Gone::default());
     drop(st);
     if let Some(noted) = t.table_locks() {
         noted.clear();
@@ -528,6 +528,69 @@ fn planted_mistakes_of_the_memory_are_found() {
     // `LockState::validate` can see the first one earlier.
     assert_bug_shows(test, NOTED_TOO_EARLY, &[WRONG_MEMORY, "lock on table"]);
     assert_bug_is_found(test, FORGOTTEN_LATE, WRONG_MEMORY);
+}
+
+const NEVER_GRANTED: &str = "deadlock";
+
+/// Two transactions want the same row. Each one comes at any time, also right
+/// before the other one releases its lock.
+async fn a_waiter_comes_before_the_release() {
+    let sys = LockSys::new();
+    let mut tasks = Vec::new();
+    for id in 1..=2 {
+        let sys = sys.clone();
+        tasks.push(spawn(async move {
+            for round in 0..2 {
+                let t = trx(id * 10 + round);
+                if let LockStatus::Waiting(w) = lock_x(&sys, &t) {
+                    w.wait().await.unwrap();
+                }
+                sys.validate().unwrap();
+                yield_now().await;
+                sys.release(t.id());
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert_empty(&sys);
+}
+
+#[test]
+fn nobody_waits_for_a_lock_that_is_gone() {
+    check(|| block_on(a_waiter_comes_before_the_release()));
+}
+
+/// A release grants nothing because it has found nobody in the queues, but
+/// that was before it took the mutex.
+pub(super) const WAITER_MISSED: &str = "waiter_missed_by_a_release";
+
+pub(super) fn release_after_an_old_look(sys: &LockSys, trx_id: TrxId) {
+    let locks = |st: &LockState| {
+        st.trxs.get(&trx_id).map_or(Vec::new(), |t| t.locks.clone())
+    };
+    let st = sys.shared.state.lock();
+    let is_alone = locks(&st)
+        .iter()
+        .all(|id| st.page_locks(st.lock(*id).page_id()) == [*id]);
+    drop(st);
+    let mut st = sys.shared.state.lock();
+    if is_alone {
+        for id in locks(&st) {
+            st.unqueue(id);
+        }
+        st.trxs.remove(&trx_id);
+    } else {
+        st.release(trx_id, &mut Gone::default());
+    }
+}
+
+#[test]
+fn a_planted_old_look_is_found() {
+    let test =
+        concat!(module_path!(), "::nobody_waits_for_a_lock_that_is_gone");
+    assert_bug_is_found(test, WAITER_MISSED, NEVER_GRANTED);
 }
 
 /// `LockState::may_be_waited_for` forgets those who wait for a table.

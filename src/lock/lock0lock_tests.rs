@@ -1116,8 +1116,8 @@ fn a_release_is_that_of_1_0_6() {
         let waits = st.trx(id).lock_wait as usize;
         let before = n_waits(&st);
         n_waited += waits;
-        let mut gone = Gone::new();
-        n_many += (st.trx(id).locks.len() > gone.locks.capacity()) as usize;
+        let mut gone = Gone::default();
+        n_many += (st.trx(id).locks.len() > gone.locks.len()) as usize;
         st.release(id, &mut gone);
         release_step_by_step(&mut expected, id);
         assert_eq!(of_all(&st), of_all(&expected), "{script:?}");
@@ -1178,7 +1178,7 @@ fn not_too_many_tables_without_a_lock_stay() {
         }
         assert_eq!(st.tables.len(), n as usize);
         st.validate(true).unwrap();
-        st.release(id, &mut Gone::new());
+        st.release(id, &mut Gone::default());
         assert!(st.tables.len() <= KEPT_TABLES);
         st.validate(true).unwrap();
     }
