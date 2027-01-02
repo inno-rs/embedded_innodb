@@ -46,6 +46,20 @@ mod tests {
         }
     }
 
+    /// Commits of several rollback segments can come in any order.
+    #[test]
+    fn the_commit_log_is_in_lsn_order() {
+        use crate::trx::trx0sys::{CommitEntry, TrxSysState};
+        let mut st = TrxSysState::default();
+        for (i, lsn) in [20, 50, 30, 60, 10, 60, 70].into_iter().enumerate() {
+            let trx_id = i as u64 + 1;
+            st.log_commit(CommitEntry { lsn, trx_id, trx_no: trx_id });
+            assert!(st.commit_log.iter().is_sorted_by_key(|e| e.lsn));
+        }
+        let ids: Vec<_> = st.commit_log.iter().map(|e| e.trx_id).collect();
+        assert_eq!(ids, [5, 1, 3, 2, 6, 4, 7]);
+    }
+
     #[fixture]
     fn trx() -> Arc<Trx> {
         Arc::new(Trx::new(TrxId(1)))
