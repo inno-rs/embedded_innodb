@@ -640,6 +640,20 @@ impl<E> Deref for Stopped<E> {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Is set while the read hook of a page runs.
+    pub(crate) static READ_HOOK: ();
+}
+
+/// Whether this task finishes a page that it has read into the buffer pool.
+/// Nobody gets the page before that. If the task waits for a test here, the
+/// test must not need the page.
+#[cfg(test)]
+pub(crate) fn in_read_hook() -> bool {
+    READ_HOOK.try_with(|_| ()).is_ok()
+}
+
 /// Whether this thread has a recorder.
 pub(crate) fn is_recording() -> bool {
     LISTENING.with_borrow(Option::is_some)

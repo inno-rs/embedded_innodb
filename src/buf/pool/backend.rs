@@ -1593,7 +1593,10 @@ async fn read_in<B: PoolBackend>(
                     l.word,
                     l.frame,
                 ));
-                if let Err((g, e)) = hook.on_read(g).await {
+                let hook = hook.on_read(g);
+                #[cfg(test)]
+                let hook = crate::tests::test0event::READ_HOOK.scope((), hook);
+                if let Err((g, e)) = hook.await {
                     g.into_latch();
                     undo.armed = write_unfinished(base, b, id).await;
                     res = Err(e);
