@@ -1130,16 +1130,23 @@ fn fail_each_in_a_start(op: &'static str, step: usize) {
             });
             m.disk.fail(op, "", skip, 1);
             let mut n_errors = 0;
-            m.live_until(skip % 2 == 0, async |e| {
-                // For the tasks in the background.
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                n_errors = m.disk.n_errors();
-                assert!(n_errors > 0 || e.is_ok());
-                if let Ok(e) = e {
-                    // Afterwards the log before it can't help any more.
-                    let _ = checkpoint(&e).await;
-                }
+            let mut has_failed = false;
+            let log = Logged::of(tracing::Level::ERROR, || {
+                m.live_until(skip % 2 == 0, async |e| {
+                    // For the tasks in the background.
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    n_errors = m.disk.n_errors();
+                    assert!(n_errors > 0 || e.is_ok());
+                    has_failed = e.is_err();
+                    if let Ok(e) = e {
+                        // Afterwards the log before it can't help any more.
+                        let _ = checkpoint(&e).await;
+                    }
+                });
             });
+            // The caller gets only a code.
+            let says_why = log.contains("os error");
+            assert!(!has_failed || says_why, "{skip} times {op}: {log}");
             id += 2;
             check_after(&m, &mut rows, id);
             if n_errors == 0 {

@@ -683,7 +683,7 @@ async fn open_or_create_data_files(
                     "cannot open or create data file {}: {e}",
                     path.display()
                 );
-                return Err(e.into());
+                return Err(e.code());
             }
         }
     }

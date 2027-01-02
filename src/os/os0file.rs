@@ -93,7 +93,20 @@ impl OsError {
         if self.kind != OsErrorKind::RuntimeEnded {
             tracing::error!("{self}: {what}");
         }
-        DbErr::from(self)
+        self.code()
+    }
+
+    /// The engine error code (`db_err` / `ib_err_t`), for an error that is
+    /// logged already.
+    ///
+    /// ref: fil/fil0fil.c, which turns a full disk into `DB_OUT_OF_FILE_SPACE`
+    /// and every other I/O failure into `DB_ERROR`-class codes.
+    pub(crate) fn code(&self) -> DbErr {
+        match self.kind {
+            OsErrorKind::DiskFull => DbErr::OutOfFileSpace,
+            OsErrorKind::NotFound => DbErr::TablespaceDeleted,
+            _ => DbErr::IoError,
+        }
     }
 }
 
@@ -116,17 +129,14 @@ impl std::error::Error for OsError {
     }
 }
 
-/// Map an OS error onto the engine error code space (`db_err` / `ib_err_t`).
-///
-/// ref: fil/fil0fil.c, which turns a full disk into `DB_OUT_OF_FILE_SPACE`
-/// and every other I/O failure into `DB_ERROR`-class codes.
+/// Logs the error, because the code has neither the file nor the reason. See
+/// [`OsError::code`].
 impl From<OsError> for DbErr {
     fn from(e: OsError) -> Self {
-        match e.kind {
-            OsErrorKind::DiskFull => DbErr::OutOfFileSpace,
-            OsErrorKind::NotFound => DbErr::TablespaceDeleted,
-            _ => DbErr::IoError,
+        if e.kind != OsErrorKind::RuntimeEnded {
+            tracing::error!("{e}");
         }
+        e.code()
     }
 }
 
