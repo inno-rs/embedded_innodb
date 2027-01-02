@@ -19,7 +19,7 @@ use crate::{
     btr::{btr0pcur::BtrPcur, btr0types::BTR_SEARCH_LEAF},
     mtr::mtr0env::EnvMtr,
     row::row0vers::{held_user_rec, newest_whole_version},
-    tests::test0event::Recorder,
+    tests::test0event::{Recorder, in_read_hook},
 };
 
 /// Other bytes for each `version`, which can't be compressed.
@@ -243,7 +243,8 @@ async fn readers_between_any_two_pages(
     let all = reads.clone();
     let n_steps = AtomicUsize::new(0);
     events.between_steps(move || {
-        if READS.try_with(|_| ()).is_ok() {
+        // The reader may wait for a page that another task reads.
+        if READS.try_with(|_| ()).is_ok() || in_read_hook() {
             return None;
         }
         let n = n_steps.fetch_add(1, Ordering::Relaxed);
@@ -281,6 +282,8 @@ async fn readers_between_any_two_pages(
     reads.change(&[None], true).await;
     purged().await;
     events.end_life();
+    // A task of the engine may still have a reader.
+    drop(reads.turn.lock().await);
     {
         let v = reads.versions.lock();
         println!("{} reads, {} of an older version", v.n_reads, v.n_older);
