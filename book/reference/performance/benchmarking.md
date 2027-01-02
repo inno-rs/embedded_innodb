@@ -60,6 +60,13 @@ python3 benches/round.py --steps core --build                # needs no quiet ma
 python3 benches/round.py --steps core --go-on --minutes 120  # again until it is complete
 ```
 
+Five more steps are for single pages of the book, and also only run if `--steps` names them.
+`readers` runs YCSB C with the versions before and after readers got rid of the shared lock. `past`
+scans rows as they were before 25 changes, and opens a view after many commits. `history` counts
+the undo logs that wait for purge while threads update rows. `builds` compares `--release` with
+`release-lto`, and 1.0.6 with and without its hash index, with single searches
+(`benches/search.c`) and `ib_perf1`. `pools` runs YCSB with the three kinds of buffer pool.
+
 Every result is written at once. `--go-on` keeps the points that all versions have run in a
 round, and runs the rest. With a larger `--rounds`, it adds rounds.
 

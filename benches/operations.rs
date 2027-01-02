@@ -1,9 +1,10 @@
 //! How long the work around the statements takes (issue #341): growing and
 //! shrinking the buffer pool (#371), many tablespaces (#486), and the start
-//! after a crash (#366).
+//! after a crash (#366). And what old versions cost: reading them, and how many
+//! are waiting for purge (#828).
 //!
 //! This is the program for one run. `benches/round.py` builds it, makes the
-//! files, and has a step for each of the three.
+//! files, and has a step for each of them.
 //!
 //! ```text
 //! operations load    DIR MB
@@ -14,6 +15,8 @@
 //! operations recover DIR LOG_MB [NAME=VALUE...]
 //! operations insert  DIR LOG_MB THREADS SECONDS
 //! operations insert-random DIR LOG_MB THREADS SECONDS
+//! operations past    DIR ROWS CHANGES COMMITS
+//! operations history DIR THREADS SECONDS
 //! ```
 //!
 //! * `load` makes a table with `MB` of rows of 1 KB, for `resize`.
@@ -37,19 +40,26 @@
 //!   room. From then on, the inserts are measured for `SECONDS`. It also
 //!   prints `MEASURED BEGIN END`, in seconds since 1970, for the state of the
 //!   disk: the writes before that can make an SSD slow for a while.
+//! * `past` changes each of `ROWS` rows `CHANGES` times, with everything in
+//!   memory. Then it scans them as they are now and as they were before the
+//!   changes. After `COMMITS` more transactions, it opens views of the first
+//!   moment.
+//! * `history` lets threads update random rows for `SECONDS`, each in a
+//!   transaction, and prints the largest number of undo logs that weren't
+//!   purged.
 //!
 //! `resize`, `open` and `recover` change the files in `DIR`: give them a copy.
 //! The results are lines `RESULT NAME NUMBER WHAT`. Memory is the resident
 //! memory of the process, buffer pool included.
 
 use std::{
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     time::{Duration, Instant, SystemTime},
 };
 
 use innodb::api::{
-    ColAttr, ColType, Config, Engine, LckMode, ShutdownMode, SrchMode,
-    TableSchema, TblFmt, TrxLevel,
+    ColAttr, ColType, Config, DbErr, Engine, HistoryRetention, LckMode,
+    ShutdownMode, SrchMode, TableSchema, TblFmt, Trx, TrxLevel,
 };
 use rand::Rng;
 use tokio::runtime::Handle;
@@ -491,6 +501,89 @@ async fn insert_until(
     times
 }
 
+/// Reads all rows in the order of their keys.
+async fn scan(engine: &Engine, trx: Trx) -> u64 {
+    let mut c = engine.open_table(TABLE, Some(&trx)).await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    let mut n = 0;
+    let mut moved = c.first().await;
+    while moved.is_ok() {
+        c.read_row(&mut row).await.unwrap();
+        n += 1;
+        moved = c.next().await;
+    }
+    assert_eq!(moved.unwrap_err().code(), DbErr::EndOfIndex);
+    c.close().await.unwrap();
+    trx.commit().await.unwrap();
+    n
+}
+
+async fn past(engine: &Engine, rows: u64, changes: u64, commits: u64) {
+    let first = engine.current_lsn().unwrap();
+    for i in 0..changes {
+        access(engine, 0..rows, Some(i as u8)).await;
+    }
+    let level = TrxLevel::RepeatableRead;
+    let (mut now_ms, mut past_ms) = (Vec::new(), Vec::new());
+    for _ in 0..3 {
+        let now = engine.trx_begin(level).await.unwrap();
+        let old = engine.trx_begin_at_lsn(first).await.unwrap();
+        for (ms, trx) in [(&mut now_ms, now), (&mut past_ms, old)] {
+            let begin = Instant::now();
+            assert_eq!(scan(engine, trx).await, rows);
+            ms.push(begin.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    for i in 0..commits {
+        access(engine, std::iter::once(i % rows), Some(i as u8)).await;
+    }
+    let mut view_us = Vec::new();
+    for _ in 0..5 {
+        let begin = Instant::now();
+        let trx = engine.trx_begin_at_lsn(first).await.unwrap();
+        view_us.push(begin.elapsed().as_secs_f64() * 1e6);
+        trx.commit().await.unwrap();
+    }
+    for (name, mut times) in
+        [("now_ms", now_ms), ("past_ms", past_ms), ("view_us", view_us)]
+    {
+        times.sort_by(f64::total_cmp);
+        println!("RESULT {name} {:.3}", times[times.len() / 2]);
+    }
+}
+
+/// Prints the longest history while `threads` update rows for `time`.
+fn history(
+    rt: &Handle,
+    engine: &Engine,
+    rows: u64,
+    threads: u64,
+    time: Duration,
+) {
+    let sys = &engine.srv().unwrap().trx_sys;
+    let (updates, begin) = (AtomicU64::new(0), Instant::now());
+    let mut longest = 0;
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            on_threads(threads, |_| {
+                let mut rng = rand::rng();
+                while begin.elapsed() < time {
+                    let key = std::iter::once(rng.random_range(0..rows));
+                    rt.block_on(access(engine, key, Some(rng.random())));
+                    updates.fetch_add(1, Relaxed);
+                }
+            })
+        });
+        while begin.elapsed() < time {
+            longest = longest.max(sys.history_len());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    println!("RESULT longest_history {longest}");
+    let s = time.as_secs_f64();
+    println!("RESULT updates_s {:.0}", updates.into_inner() as f64 / s);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args()
         .skip(1)
@@ -550,6 +643,20 @@ fn main() {
             let engine = start(&[(POOL, 2048), (LOG, n[0])]);
             let time = Duration::from_secs(n[2]);
             insert(rt, &engine, n[0], random, n[1], time);
+        }
+        "past" => {
+            let engine = start(&[(POOL, 2048), (LOG, 256)]);
+            load(rt, &engine, n[0]);
+            let all = HistoryRetention::UntilTrimmed;
+            engine.set_history_retention(all).unwrap();
+            rt.block_on(past(&engine, n[0], n[1], n[2]));
+        }
+        "history" => {
+            const ROWS: u64 = 100_000;
+            let engine = start(&[(POOL, 1024), (LOG, 256)]);
+            load(rt, &engine, ROWS);
+            let time = Duration::from_secs(n[1]);
+            history(rt, &engine, ROWS, n[0], time);
         }
         "create" => {
             let engine = start(&[(POOL, 256), (LOG, 256)]);
