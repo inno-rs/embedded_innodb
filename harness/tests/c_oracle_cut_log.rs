@@ -711,6 +711,13 @@ fn child() {
             .build()
             .unwrap()
     };
+    if role.starts_with("r_") {
+        // For the report of a cut that fails.
+        tracing_subscriber::fmt()
+            .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+            .with_ansi(false)
+            .init();
+    }
     match role.as_str() {
         "c_base" => c_base(),
         "c_work" => c_work(&dir),
