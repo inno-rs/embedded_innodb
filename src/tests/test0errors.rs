@@ -11,6 +11,7 @@ use std::{
     collections::{BTreeSet, HashSet},
     future::poll_fn,
     panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::SeqCst},
@@ -1385,6 +1386,97 @@ fn a_failed_creation_keeps_older_files() {
             log.contains("ib_logfile0") && log.contains("delete"),
             "{log}"
         );
+    });
+}
+
+/// Every error of the system that becomes a [`DbErr`] is logged. But it is no
+/// error that a file is missing or there when the engine expects that.
+#[test]
+fn a_normal_life_logs_no_error() {
+    async fn live(e: &Engine, n: u32) {
+        for db in ["n", "o", "p"] {
+            e.database_create(db).await.unwrap();
+        }
+        for t in ["n/a", "n/b", "n/c", "n/d", "o/e"] {
+            ddl(e, None, t).await;
+            let trx = begin(e).await;
+            for id in 1..=n {
+                let op = Op::Put(t.into(), id, (1, 1));
+                dml(e, &trx, &op, false).await.unwrap();
+            }
+            trx.commit().await.unwrap();
+        }
+        ddl(e, Some("n/a"), "n/x").await;
+        ddl(e, Some("n/b"), "p/b").await;
+        e.table_truncate("n/c").await.unwrap();
+        let trx = begin(e).await;
+        trx.schema_lock_exclusive().await.unwrap();
+        trx.table_drop("n/d").await.unwrap();
+        create_table(&trx, "n/y", TblFmt::Compact).await.unwrap();
+        trx.rollback().await.unwrap();
+        // A table and a database that don't exist, and one that does.
+        e.open_table("n/z", None).await.map(|_| ()).unwrap_err();
+        e.database_drop("z").await.unwrap();
+        e.database_create("n").await.unwrap();
+        e.database_drop("o").await.unwrap();
+        // For the tasks in the background.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+    }
+    async fn end(e: &Engine) {
+        for db in ["n", "p"] {
+            e.database_drop(db).await.unwrap();
+        }
+    }
+
+    Machine::run(|m| {
+        let m = m.empty_disk();
+        let mut stray = None;
+        let log = Logged::of(tracing::Level::ERROR, || {
+            m.live(async |e| {
+                live(&e, 3).await;
+                e.shutdown(ShutdownMode::Normal).await.unwrap();
+            });
+            stray = Some(m.disk.files());
+            m.live(async |e| {
+                end(&e).await;
+                e.shutdown(ShutdownMode::Normal).await.unwrap();
+            });
+            // After the kill, and then after the power failure, recovery
+            // repeats what was done with the files.
+            m.live_and_kill(async |e| live(&e, 300).await);
+            m.live(async |e| {
+                end(&e).await;
+                live(&e, 300).await;
+            });
+            m.live(async |e| {
+                e.open_table("p/b", None).await.unwrap();
+                end(&e).await;
+                e.shutdown(ShutdownMode::Normal).await.unwrap();
+            });
+        });
+        assert_eq!(log, "");
+
+        // A file without a table, and ones that are no tablespaces.
+        let mut files = stray.unwrap();
+        let of = |t: &str| Path::new(HOME).join(t);
+        let d = files[&of("n/d.ibd")].clone();
+        files.insert(of("n/stray.ibd"), vec![0; 3]);
+        files.insert(of("n/text.ibd"), vec![b'x'; 5 * UNIV_PAGE_SIZE]);
+        files.insert(of("p/copy.ibd"), d);
+        let m = m.with_files(&files);
+        let log = Logged::of(tracing::Level::ERROR, || {
+            for _ in 0..2 {
+                m.live_and_kill(async |e| {
+                    ddl(&e, None, "n/new").await;
+                    e.table_truncate("n/new").await.unwrap();
+                    let trx = begin(&e).await;
+                    trx.schema_lock_exclusive().await.unwrap();
+                    trx.table_drop("n/new").await.unwrap();
+                    trx.commit().await.unwrap();
+                });
+            }
+        });
+        assert_eq!(log, "");
     });
 }
 
